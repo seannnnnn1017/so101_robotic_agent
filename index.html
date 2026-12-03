@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SO-101 Robotic Agent</title>
+<style>
+  :root {
+    --bg: #f3f4f1; --panel: #ffffff; --raise: #f7f8f5; --ink: #1b211f; --sub: #66716c; --faint: #98a29d; --line: #e1e5df;
+    --accent: #0f766e; --accent-ink: #ffffff; --accent-soft: #dff1ee;
+    --ok: #18794e; --okbg: #e1f3e8; --warn: #96600a; --warnbg: #fdf0d2; --bad: #b93a2c; --badbg: #fbe6e2;
+    --shadow: 0 1px 2px rgba(20,30,25,.05), 0 6px 20px rgba(20,30,25,.05);
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0e1211; --panel: #161b1a; --raise: #1c2221; --ink: #e7ecea; --sub: #93a09b; --faint: #66736e; --line: #262e2c;
+            --accent: #2dd4bf; --accent-ink: #06201c; --accent-soft: #12332e;
+            --ok: #4ade80; --okbg: #12301f; --warn: #fbbf24; --warnbg: #362a0c; --bad: #f87171; --badbg: #3b1a17;
+            --shadow: 0 1px 2px rgba(0,0,0,.3), 0 8px 24px rgba(0,0,0,.25); }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.55 "Inter", -apple-system, "Segoe UI", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif; -webkit-font-smoothing: antialiased; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+
+  /* ---------- top bar */
+  header { height: 56px; display: flex; align-items: center; gap: 14px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 15px; letter-spacing: -.01em; white-space: nowrap; }
+  .logo { width: 26px; height: 26px; border-radius: 8px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-weight: 700; font-size: 12px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 12.5px; background: var(--raise); color: var(--sub); white-space: nowrap; border: 1px solid var(--line); }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .8; }
+  .pill.ok { background: var(--okbg); color: var(--ok); border-color: transparent; } .pill.warn { background: var(--warnbg); color: var(--warn); border-color: transparent; }
+  .pill.bad { background: var(--badbg); color: var(--bad); border-color: transparent; } .pill.run { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .pill.run::before { animation: pulse 1.1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  #msg { color: var(--sub); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+  .dev { display: flex; gap: 12px; font-size: 12px; color: var(--sub); white-space: nowrap; }
+  .dev i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 5px; } .dev .no i { background: var(--bad); } .dev .no { color: var(--bad); }
+  .btn { padding: 8px 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); font-weight: 600; cursor: pointer; white-space: nowrap; transition: border-color .12s, background .12s, transform .05s; }
+  .btn:hover:not(:disabled) { border-color: var(--accent); } .btn:active:not(:disabled) { transform: translateY(1px); } .btn:disabled { opacity: .4; cursor: not-allowed; }
+  .btn.pri { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .btn.quiet { border-color: transparent; background: transparent; color: var(--sub); font-weight: 500; } .btn.quiet:hover:not(:disabled) { background: var(--raise); border-color: transparent; }
+  .btn.sm { padding: 5px 11px; font-size: 13px; }
+
+  /* ---------- layout */
+  main { height: calc(100% - 56px); display: grid; grid-template-columns: minmax(460px, 1fr) minmax(400px, 1fr); gap: 16px; padding: 16px 20px; max-width: 1560px; margin: 0 auto; }
+  .side { display: flex; flex-direction: column; gap: 14px; overflow: auto; min-height: 0; padding-bottom: 4px; }
+  .work { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+  @media (max-width: 980px) { html, body { height: auto; } main { height: auto; grid-template-columns: 1fr; } .work { min-height: 80vh; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); }
+  .card h2 { font-size: 12px; margin: 0 0 10px; color: var(--sub); font-weight: 600; letter-spacing: .04em; display: flex; justify-content: space-between; align-items: center; }
+  .cams { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .cam { position: relative; background: #0a0d0c; border-radius: 10px; overflow: hidden; aspect-ratio: 4/3; }
+  .cam img { position: relative; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cam span { position: absolute; left: 8px; bottom: 7px; font-size: 11px; color: #fff; background: rgba(0,0,0,.5); backdrop-filter: blur(4px); padding: 1px 8px; border-radius: 6px; }
+  .cam em { position: absolute; inset: 0; display: grid; place-items: center; color: #6b7672; font-style: normal; font-size: 12px; }
+  .joints { font: 11.5px var(--mono); color: var(--sub); margin-top: 10px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px 14px; }
+  .joints b { color: var(--ink); font-weight: 500; float: right; }
+  .now { font-size: 15px; font-weight: 600; line-height: 1.4; min-height: 42px; display: flex; align-items: center; color: var(--faint); }
+  .now.live { color: var(--accent); } .now.wait { color: var(--warn); }
+  .bar { height: 5px; background: var(--raise); border-radius: 3px; margin-top: 8px; overflow: hidden; } .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s linear; }
+  .att { font-size: 12px; color: var(--sub); margin-top: 7px; display: flex; gap: 12px; flex-wrap: wrap; min-height: 18px; }
+  .att .y { color: var(--ok); }
+  label.f { font-size: 12px; color: var(--sub); display: block; margin: 0 0 4px; }
+  select, input[type=number], textarea { width: 100%; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--raise); outline: none; }
+  select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  .hint { font-size: 12px; color: var(--sub); font-weight: 400; }
+  details.fold > summary { cursor: pointer; color: var(--sub); font-size: 12px; font-weight: 600; letter-spacing: .04em; list-style: none; display: flex; justify-content: space-between; }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary::after { content: "＋"; } details.fold[open] > summary::after { content: "－"; }
+  #log { font: 11.5px/1.5 var(--mono); background: var(--raise); border-radius: 9px; padding: 9px 11px; height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin-top: 10px; color: var(--sub); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+  /* ---------- tabs */
+  .tabs { display: flex; gap: 4px; padding: 10px 14px 0; border-bottom: 1px solid var(--line); }
+  .tab { padding: 9px 16px 11px; border: none; background: none; cursor: pointer; font-weight: 600; color: var(--sub); border-bottom: 2px solid transparent; margin-bottom: -1px; display: flex; gap: 8px; align-items: baseline; }
+  .tab:hover { color: var(--ink); } .tab.on { color: var(--accent); border-bottom-color: var(--accent); }
+  .tab small { font-weight: 500; color: var(--faint); }
+  .pane { display: none; flex: 1; min-height: 0; flex-direction: column; } .pane.on { display: flex; }
+
+  /* ---------- agent chat */
+  .world { display: flex; gap: 6px; flex-wrap: wrap; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--raise); min-height: 45px; align-items: center; }
+  .chip { display: inline-flex; gap: 6px; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12.5px; background: var(--panel); border: 1px solid var(--line); color: var(--sub); }
+  .chip b { color: var(--ink); font-weight: 600; } .chip.table { background: var(--warnbg); border-color: transparent; color: var(--warn); } .chip.table b { color: var(--warn); }
+  .chip.gone { background: var(--okbg); border-color: transparent; color: var(--ok); } .chip.gone b { color: var(--ok); } .chip.bad { background: var(--badbg); border-color: transparent; color: var(--bad); } .chip.bad b { color: var(--bad); }
+  #chat { flex: 1; overflow: auto; padding: 22px 22px 8px; display: flex; flex-direction: column; gap: 16px; }
+  .empty { margin: auto; text-align: center; color: var(--sub); max-width: 420px; } .empty h3 { margin: 0 0 6px; font-size: 17px; color: var(--ink); font-weight: 650; }
+  .m { display: flex; gap: 10px; width: 100%; max-width: 780px; }
+  .m.new { animation: rise .22s ease-out; } @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+  .m.user { align-self: flex-end; width: auto; } .m.user .bub { background: var(--accent); color: var(--accent-ink); border-radius: 16px 16px 4px 16px; padding: 10px 14px; font-weight: 500; }
+  .av { flex: none; width: 28px; height: 28px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font-weight: 700; font-size: 12px; margin-top: 2px; }
+  .body { min-width: 0; flex: 1; }
+  .meta { font-size: 11.5px; color: var(--faint); margin-bottom: 4px; }
+  .say { line-height: 1.6; } .say b { font-weight: 600; }
+  .look { display: flex; gap: 12px; align-items: flex-start; }
+  .look img { width: 148px; aspect-ratio: 4/3; object-fit: cover; border-radius: 9px; display: block; cursor: zoom-in; border: 1px solid var(--line); flex: none; background: var(--raise); }
+  .tool { margin-top: 9px; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; background: var(--raise); }
+  .tool .t { display: flex; gap: 9px; align-items: center; padding: 9px 12px; }
+  .tool .ic { flex: none; width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; font-size: 10px; background: var(--panel); border: 1px solid var(--line); color: var(--sub); }
+  .tool .nm { font: 11.5px var(--mono); color: var(--sub); } .tool .sen { font-weight: 600; }
+  .tool .r { border-top: 1px solid var(--line); padding: 7px 12px; font-size: 12.5px; color: var(--sub); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .tool .t + .r { } .tool > .r:first-child { border-top: none; }
+  .tool.live { border-color: var(--accent); } .tool.live .ic { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .tool.wait { border-color: var(--warn); } .tool.wait .r { background: var(--warnbg); color: var(--warn); font-weight: 600; }
+  .spin { width: 12px; height: 12px; border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; display: inline-block; } @keyframes sp { to { transform: rotate(360deg); } }
+  details.raw { margin-top: 7px; } details.raw summary { cursor: pointer; font-size: 12px; color: var(--faint); } details.raw pre { font: 11.5px/1.5 var(--mono); color: var(--sub); white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; padding: 8px 10px; background: var(--raise); border-radius: 8px; }
+  .dots i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--faint); margin-right: 4px; animation: bl 1.2s infinite; } .dots i:nth-child(2) { animation-delay: .2s; } .dots i:nth-child(3) { animation-delay: .4s; }
+  @keyframes bl { 0%, 60%, 100% { opacity: .25; } 30% { opacity: 1; } }
+  .final { display: inline-block; padding: 9px 14px; border-radius: 12px; font-weight: 600; } .final.ok { background: var(--okbg); color: var(--ok); } .final.warn { background: var(--warnbg); color: var(--warn); } .final.bad { background: var(--badbg); color: var(--bad); }
+  .composer { border-top: 1px solid var(--line); padding: 12px 18px 14px; }
+  .cbox { display: flex; gap: 10px; align-items: flex-end; border: 1px solid var(--line); border-radius: 14px; padding: 8px 8px 8px 14px; background: var(--raise); } .cbox:focus-within { border-color: var(--accent); }
+  .cbox textarea { border: none; background: none; padding: 7px 0; resize: none; min-height: 24px; max-height: 120px; }
+  .send { flex: none; width: 38px; height: 38px; border-radius: 11px; border: none; background: var(--accent); color: var(--accent-ink); font-size: 17px; font-weight: 700; cursor: pointer; } .send:disabled { opacity: .35; cursor: not-allowed; } .send.stop { background: var(--bad); color: #fff; font-size: 12px; }
+  .copts { display: flex; gap: 16px; align-items: center; margin-top: 8px; font-size: 12.5px; color: var(--sub); flex-wrap: wrap; }
+  .tg { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; user-select: none; } .tg input { display: none; } .tg b { color: var(--ink); font-weight: 650; }
+  .tg .sl { width: 36px; height: 20px; border-radius: 999px; background: var(--line); position: relative; transition: background .15s; }
+  .tg .sl::after { content: ""; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: transform .15s; }
+  .tg input:checked + .sl { background: var(--warn); } .tg input:checked + .sl::after { transform: translateX(16px); } .tg input:checked ~ b { color: var(--warn); }
+  .sw { display: inline-flex; gap: 7px; align-items: center; cursor: pointer; } .sw input { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; }
+
+  /* ---------- pi0.5 tab */
+  .pi { padding: 24px; overflow: auto; }
+  .pi h3 { margin: 0 0 4px; font-size: 17px; font-weight: 650; } .pi p { margin: 0 0 18px; color: var(--sub); }
+  .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+  .pick { padding: 14px 16px; border-radius: 13px; border: 1px solid var(--line); background: var(--raise); }
+  .pick .zh { font-size: 18px; font-weight: 650; display: block; } .pick .en { font: 12px var(--mono); color: var(--sub); display: block; }
+  .dst { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
+  .go { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; border: 1px dashed var(--line); background: transparent; font-size: 12.5px; color: var(--sub); cursor: pointer; transition: border-color .12s, transform .05s; }
+  .go i { width: 9px; height: 9px; border-radius: 3px; } .go.tr { border-style: solid; background: var(--panel); color: var(--ink); font-weight: 600; }
+  .go:hover:not(:disabled) { border-color: var(--accent); } .go:active:not(:disabled) { transform: translateY(1px); } .go:disabled { opacity: .45; cursor: not-allowed; }
+  .go.live { border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); opacity: 1 !important; }
+  table { width: 100%; border-collapse: collapse; } th { text-align: left; font-size: 11.5px; color: var(--faint); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid var(--line); font-size: 13px; } td.mono { font: 12px var(--mono); color: var(--sub); white-space: nowrap; }
+  .sec { margin-top: 28px; } .sec h4 { margin: 0 0 8px; font-size: 12px; color: var(--sub); font-weight: 600; letter-spacing: .04em; }
+  table.ed td { padding: 3px 4px 3px 0; border: none; } table.ed th { padding: 4px 4px 4px 0; border: none; }
+  table.ed { table-layout: fixed; } table.ed input, table.ed select { width: 100%; padding: 6px 8px; font-size: 13px; border-radius: 8px; border: 1px solid var(--line); background: var(--raise); outline: none; }
+  table.ed input:focus { border-color: var(--accent); }
+  #settings { background: var(--panel); color: var(--ink); width: 860px; max-height: 90vh; border: 1px solid var(--line); border-radius: 16px; }
+  .set { padding: 18px 22px 20px; } .set .sh { display: flex; justify-content: space-between; align-items: center; font-size: 16px; }
+  .set h4 { margin: 18px 0 10px; font-size: 12px; color: var(--sub); font-weight: 600; letter-spacing: .04em; }
+  .tg.big { align-items: flex-start; gap: 12px; } .tg.big .sl { flex: none; margin-top: 2px; } .tg.big input:checked + .sl { background: var(--accent); } .tg.big input:checked ~ span b { color: var(--ink); }
+  .tg.big .d { display: block; color: var(--sub); font-size: 12.5px; margin-top: 2px; line-height: 1.5; }
+  .exp-go { display: grid; grid-template-columns: 1fr 130px auto; gap: 10px; align-items: end; }
+  .exp-now { margin-top: 12px; padding: 10px 14px; border-radius: 11px; background: var(--raise); border: 1px solid var(--line); color: var(--sub); display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
+  .exp-now.live { border-color: var(--accent); color: var(--ink); } .exp-now b { font-variant-numeric: tabular-nums; }
+  .wsec { margin-top: 26px; } .wsec h4 { margin: 0 0 8px; font-size: 15px; font-weight: 650; display: flex; gap: 10px; align-items: baseline; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 8px; }
+  .stat { padding: 9px 12px; border-radius: 10px; background: var(--raise); border: 1px solid var(--line); } .stat span { display: block; font-size: 11.5px; color: var(--sub); }
+  .stat b { font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; } .stat small { color: var(--sub); font-weight: 500; font-size: 12px; margin-left: 5px; }
+  input.cell { padding: 4px 7px; border-radius: 7px; border: 1px solid var(--line); background: var(--raise); outline: none; font-size: 13px; }
+  input.cell.n { width: 50px; text-align: center; } input.cell.note { width: 100%; min-width: 90px; }
+  .tagr { font-size: 12px; padding: 1px 8px; border-radius: 999px; white-space: nowrap; } .tagr.ok { background: var(--okbg); color: var(--ok); } .tagr.warn { background: var(--warnbg); color: var(--warn); } .tagr.bad { background: var(--badbg); color: var(--bad); }
+  dialog { border: none; border-radius: 12px; padding: 0; max-width: 92vw; background: #000; } dialog img { display: block; max-width: 92vw; max-height: 88vh; } dialog::backdrop { background: rgba(0,0,0,.72); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">SO</span>SO-101 Robotic Agent</div>
+  <span id="phase" class="pill">…</span>
+  <span id="msg"></span>
+  <div class="dev" id="dev"></div>
+  <button class="btn" id="bSet" title="設定">⚙ 設定</button>
+  <button class="btn danger" id="bStop" title="停止並讓手臂回起始姿勢（Esc）">■ 停止並回原位</button>
+</header>
+<main>
+  <div class="side">
+    <div class="card">
+      <h2>即時畫面 <span class="hint" id="camMode"></span></h2>
+      <div class="cams">
+        <div class="cam"><em>未連線</em><img id="camThird" alt="" hidden><span>側面 D435i</span></div>
+        <div class="cam"><em>未連線</em><img id="camWrist" alt="" hidden><span>腕部 C270</span></div>
+      </div>
+      <div class="joints" id="joints"></div>
+    </div>
+    <div class="card">
+      <h2>pi0.5 正在執行</h2>
+      <div class="now" id="cmd">—</div>
+      <div class="bar"><i id="bar"></i></div>
+      <div class="att" id="att"></div>
+      <div class="row"><button class="btn sm" id="bEnd" disabled>結束這次嘗試，回原位</button></div>
+    </div>
+    <div class="card">
+      <h2>手臂與權重</h2>
+      <label class="f">pi0.5 權重</label>
+      <select id="model"></select>
+      <div class="hint" id="srvHint" style="margin-top:6px"></div>
+      <div class="row">
+        <button class="btn pri" id="bConnect">連線手臂</button>
+        <button class="btn" id="bDisconnect" disabled>結束連線</button>
+        <button class="btn quiet sm" id="bSrv"></button>
+        <button class="btn quiet sm" id="bInt" title="等同 Ctrl+C">強制中斷</button>
+      </div>
+      <div class="hint" style="margin-top:8px">連線時手臂會慢慢移到起始姿勢。換權重要先結束連線。</div>
+    </div>
+    <div class="card">
+      <details class="fold"><summary>系統紀錄</summary><div id="log"></div></details>
+    </div>
+  </div>
+
+  <div class="work">
+    <div class="tabs">
+      <button class="tab on" data-tab="agent">Agent <small>harness ＋ pi0.5</small></button>
+      <button class="tab" data-tab="pi">單獨測試 pi0.5 <small>不經過 Qwen</small></button>
+      <button class="tab" data-tab="exp">實驗 <small>完成率紀錄</small></button>
+    </div>
+
+    <div class="pane on" id="pane-agent">
+      <div class="world" id="world"><span class="hint">任務開始後，這裡顯示每種物件還在不在桌上</span></div>
+      <div id="chat"></div>
+      <div class="composer">
+        <div class="cbox">
+          <textarea id="task" rows="1" placeholder="告訴 agent 要做什麼…"></textarea>
+          <button class="send" id="bSend" title="開始任務（Enter）">↑</button>
+        </div>
+        <div class="copts">
+          <label class="tg" title="開：每個動作直接執行，不再問你。關：每個動作先在對話裡等你按「執行」。"><input type="checkbox" id="yolo"><span class="sl"></span><b>YOLO 模式</b><span id="yoloHint">關：每個動作先問我</span></label>
+          <span id="vlm"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-pi">
+      <div class="pi">
+        <h3>單獨測試 pi0.5</h3>
+        <p>選一種東西和要放的容器，直接把那一句送給 policy；夾爪放開或逾時後自動回原位。實心的是訓練過的組合。</p>
+        <div class="picks" id="picks"></div>
+        <div class="sec"><h4>自己打一句（原樣送給 pi0.5）</h4>
+          <div class="cbox">
+            <textarea id="free" rows="1" placeholder="Pick up the … and place it in the …"></textarea>
+            <button class="send" id="bFree" title="送給 pi0.5（Enter）" disabled>↑</button>
+          </div>
+          <div class="hint" style="margin-top:6px">pi0.5 只學過上面按鈕的句型；其他寫法是在試它能不能泛化。一樣是夾爪放開或逾時後自動回原位。</div>
+        </div>
+        <div class="sec"><h4>測試紀錄</h4>
+          <table><thead><tr><th>時間</th><th>權重</th><th>指令</th><th>結果</th></tr></thead><tbody id="mlog"></tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-exp">
+      <div class="pi">
+        <h3>實驗紀錄</h3>
+        <p>擺好桌面後按「開始一次試驗」：agent 以 YOLO 模式跑完整個任務，結束時自動記下完成幾個物品和總時間。紀錄依 pi0.5 權重分開統計。</p>
+        <div class="exp-go">
+          <div><label class="f">任務文字</label><input class="cell" id="expTask" style="width:100%;padding:8px 10px;font-size:14px"></div>
+          <div><label class="f">桌上物品數</label><input type="number" id="expTotal" min="1" max="50" step="1"></div>
+          <button class="btn pri" id="bExp" disabled>開始一次試驗</button>
+        </div>
+        <div class="exp-now" id="expNow"></div>
+        <div class="hint" style="margin-top:8px">時間從送出任務算到最後一次判斷（含 Qwen 判斷和回原位，不含最後收尾）。完成數是 Qwen 從側面相機看「曾在桌上、最後不在桌上」的數量，它看不到盒子裡面；放錯盒子或掉到桌外時，請直接在表格裡改成實際數字。中途按停止的試驗也會記下來，不算數的請刪掉。</div>
+        <div id="expOut"></div>
+        <div class="row" style="margin-top:18px"><a class="btn sm" href="/api/experiments.csv" style="text-decoration:none">下載 CSV</a><span class="hint">每次試驗的判斷照片和過程在 Thor 的 runs/＜編號＞/</span></div>
+      </div>
+    </div>
+  </div>
+</main>
+<dialog id="settings">
+  <div class="set">
+    <div class="sh"><b>設定</b><button class="btn quiet sm" id="bSetClose">關閉</button></div>
+    <h4>Agent</h4>
+    <label class="tg big"><input type="checkbox" id="fixed" checked><span class="sl"></span>
+      <span><b>固定物件類型</b><span class="d" id="fixedHint"></span></span></label>
+    <div class="grid2" style="margin-top:14px;align-items:start">
+      <div><label class="f">規劃模型（Qwen，跑在 Thor 的 ollama）</label><select id="vlmSel"></select>
+        <div class="hint" style="margin-top:4px">27b 判斷較準、較慢；9b 較快、佔記憶體少。換模型後第一次判斷要多等載入。</div></div>
+      <label class="tg big"><input type="checkbox" id="rob" checked><span class="sl"></span>
+        <span><b>在容器上方放開才算結束</b><span class="d">開：夾爪在桌面上方張開（東西滑掉、重夾）不算結束，讓 pi0.5 繼續；只有手臂轉到紅盒／藍籃上方放開才回原位。關：夾爪一張開就結束。</span></span></label>
+    </div>
+    <h4>固定的物件種類（<span id="fixedN"></span> 種；單獨測試的按鈕也是這一份）</h4>
+    <table class="ed"><thead><tr><th style="width:40%">中文名（顯示用）</th><th>英文名（Qwen 認這個名字，句子裡也用它）</th><th style="width:34px"></th></tr></thead>
+      <tbody id="objRows"></tbody></table>
+    <div class="row"><button class="btn sm" id="bObjAdd">＋ 新增一種</button><button class="btn pri sm" id="bObjSave">儲存</button>
+      <button class="btn quiet sm" id="bObjReset">還原預設</button><span class="hint" id="objMsg"></span></div>
+    <div class="hint" style="margin-top:6px">這裡只固定「有哪些東西」。每一種要放到哪個盒子，由 Qwen 依你在 Agent 輸入的任務文字決定；句子固定是 Pick up the ＜英文名＞ and place it in the ＜容器＞。pi0.5 只學過預設五種，新增的種類不一定夾得起來。任務進行中不能改。</div>
+    <h4>執行參數（兩個分頁共用）</h4>
+    <div class="grid2">
+          <div><label class="f">每次嘗試上限（秒）</label><input type="number" id="o_attempt_timeout_s" step="5"></div>
+          <div><label class="f">放開後再等（秒）</label><input type="number" id="o_post_release_s" step="0.5"></div>
+          <div><label class="f">夾爪變化門檻（0–100）</label><input type="number" id="o_grip_delta" step="1"></div>
+          <div><label class="f">同一種最多嘗試（agent）</label><input type="number" id="o_max_attempts_per_object" step="1"></div>
+          <div><label class="f">回原位時間（秒，0.8–5）</label><input type="number" id="o_home_s" step="0.1" min="0.8" max="5"></div>
+        </div>
+    <div class="hint" style="margin-top:14px">設定在下一次開始任務／按測試按鈕時生效，會記在這個瀏覽器裡。</div>
+  </div>
+</dialog>
+<dialog id="zoom"><img id="zoomImg" alt=""></dialog>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let expV = null, expWeights = '';
+let cfg = null, since = 0, chatKey = '', mlogKey = null, streaming = false, servers = [], LABEL = {}, shown = 0;
+const OPTS = ['attempt_timeout_s', 'post_release_s', 'grip_delta', 'max_attempts_per_object', 'home_s'];
+const PHASE = {idle:['未連線',''], connecting:['連線中','warn'], ready:['待命','ok'], judging:['看桌面','run'], confirm:['等你確認','warn'],
+               executing:['執行中','run'], homing:['回原位','run'], done:['完成','ok'], stopped:['已停止','warn'], error:['錯誤','bad']};
+const BOX = {'red box': '#dc4b3e', 'blue basket': '#3b82f6'};
+const zh = n => LABEL[n] || n;
+const BUSY = ['judging', 'confirm', 'executing', 'homing'];
+
+async function post(path, body) {
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json','X-Panel':'1'}, body: JSON.stringify(body || {})});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) alert(j.error || ('失敗 ' + r.status));
+  refresh();
+}
+const opts = () => ({...Object.fromEntries(OPTS.map(k => [k, parseFloat($('o_' + k).value)])), release_over_box: $('rob').checked});
+
+function tab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.tab === name));
+  document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'pane-' + name));
+  history.replaceState(null, '', '#' + name);
+}
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => tab(t.dataset.tab));
+const hashTab = () => ['pi', 'exp'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'agent';
+window.addEventListener('hashchange', () => tab(hashTab()));
+
+function showObjects() {
+  LABEL = {}; cfg.objects.forEach(o => LABEL[o.name] = o.label);
+  const tr = new Set(cfg.trained.map(t => t.join('|')));
+  $('picks').innerHTML = cfg.objects.map(o => `<div class="pick" data-name="${esc(o.name)}">
+     <span class="zh">${esc(o.label)}</span><span class="en">${esc(o.name)}</span>
+     <div class="dst">${cfg.places.map(p => `<button class="go ${tr.has(o.name + '|' + p) ? 'tr' : ''}" data-place="${esc(p)}" data-sentence="${esc(autoSent(o.name, p))}"
+        title="${esc(autoSent(o.name, p))}${tr.has(o.name + '|' + p) ? '（訓練過）' : '（沒訓練過這個組合）'}" disabled><i style="background:${BOX[p] || '#888'}"></i>${esc(p)}</button>`).join('')}</div></div>`).join('');
+  $('fixedN').textContent = cfg.objects.length;
+  editRows(cfg.objects);
+}
+const autoSent = (n, p) => `Pick up the ${n} and place it in the ${p}`;
+function editRows(list) {
+  $('objRows').innerHTML = list.map(o => `<tr>
+    <td><input class="e-label" value="${esc(o.label)}" placeholder="剪刀"></td>
+    <td><input class="e-name" value="${esc(o.name)}" placeholder="scissors"></td>
+    <td><button class="btn quiet sm e-del" title="刪除這一種">✕</button></td></tr>`).join('');
+}
+const readRows = () => [...document.querySelectorAll('#objRows tr')].map(r => ({label: r.querySelector('.e-label').value, name: r.querySelector('.e-name').value}));
+async function saveObjects(body) {
+  const r = await fetch('/api/objects', {method:'POST', headers:{'Content-Type':'application/json','X-Panel':'1'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $('objMsg').textContent = j.error || '儲存失敗'; $('objMsg').style.color = 'var(--bad)'; return; }
+  cfg = await (await fetch('/api/config')).json(); showObjects();
+  $('objMsg').textContent = '已儲存 ' + new Date().toLocaleTimeString(); $('objMsg').style.color = 'var(--ok)';
+}
+
+async function init() {
+  cfg = await (await fetch('/api/config')).json();
+  $('task').value = cfg.task;
+  $('model').innerHTML = cfg.models.map(m => `<option value="${esc(m.yaml)}">${esc(m.model)}</option>`).join('');
+  if (cfg.default_yaml) $('model').value = cfg.default_yaml;
+  showObjects();
+  OPTS.forEach(k => $('o_' + k).value = localStorage['o_o_' + k] || cfg.timing[k]);
+  $('fixed').checked = localStorage.fixed !== 'off'; fixedHint();
+  $('vlmSel').innerHTML = (cfg.vlm.models || [cfg.vlm.model]).map(m => `<option>${esc(m)}</option>`).join('');
+  $('vlmSel').value = (cfg.vlm.models || []).includes(localStorage.vlm) ? localStorage.vlm : cfg.vlm.model;
+  $('vlmSel').onchange = () => { localStorage.vlm = $('vlmSel').value; $('vlm').textContent = `規劃模型 ${$('vlmSel').value}`; };
+  $('vlm').textContent = `規劃模型 ${$('vlmSel').value}`;
+  $('rob').checked = localStorage.rob !== 'off'; $('rob').onchange = () => localStorage.rob = $('rob').checked ? '' : 'off';
+  $('yolo').checked = !!localStorage.yolo; yoloHint();
+  $('free').value = localStorage.free || '';
+  $('expTask').value = localStorage.expTask || 'clean up the table'; $('expTotal').value = localStorage.expTotal || cfg.objects.length;
+  tab(hashTab());
+  refresh(); setInterval(refresh, 700);
+}
+
+$('model').onchange = () => refresh();
+$('bConnect').onclick = () => post('/api/connect', {yaml: $('model').value});
+$('bDisconnect').onclick = () => confirm('結束連線？手臂會回到起始位置。') && post('/api/disconnect');
+$('bInt').onclick = () => confirm('強制中斷手臂程式？') && post('/api/interrupt');
+$('bSrv').onclick = () => post('/api/server', {yaml: $('model').value, action: srvState($('model').value) === 'off' ? 'start' : 'stop'});
+$('bEnd').onclick = () => post('/api/end_attempt');
+$('bStop').onclick = () => post('/api/stop');
+$('picks').onclick = e => { const b = e.target.closest('.go'); if (b && !b.disabled) post('/api/manual', {name: b.closest('.pick').dataset.name, place: b.dataset.place, opts: opts()}); };
+function send() {
+  if ($('bSend').classList.contains('stop')) return post('/api/stop');
+  const t = $('task').value.trim();
+  if (t && !$('bSend').disabled) post('/api/run', {task: t, objects: cfg.objects.map(o => o.name), opts: {...opts(), step_mode: !$('yolo').checked, fixed_objects: $('fixed').checked, vlm_model: $('vlmSel').value}});
+}
+$('bSend').onclick = send;
+const sendFree = () => { const t = $('free').value.trim(); if (t && !$('bFree').disabled) { localStorage.free = t; post('/api/manual', {sentence: t, opts: opts()}); } };
+$('bFree').onclick = sendFree;
+$('free').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendFree(); } });
+$('bExp').onclick = () => {
+  if ($('bExp').classList.contains('danger')) return post('/api/stop');
+  const t = $('expTask').value.trim(), n = parseInt($('expTotal').value);
+  if (!t || !(n >= 1)) return alert('請填任務文字和桌上物品數');
+  localStorage.expTask = t; localStorage.expTotal = n;
+  post('/api/run', {task: t, objects: cfg.objects.map(o => o.name), experiment: {total: n},
+                    opts: {...opts(), step_mode: false, fixed_objects: $('fixed').checked, vlm_model: $('vlmSel').value}});
+};
+$('expOut').addEventListener('change', e => {
+  const tr = e.target.closest('tr[data-id]'); if (!tr) return;
+  post('/api/exp', {id: tr.dataset.id, done: tr.querySelector('.e-done').value, total: tr.querySelector('.e-total').value, note: tr.querySelector('.e-note').value});
+});
+$('expOut').addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-id]');
+  if (tr && e.target.classList.contains('e-del') && confirm('刪除這筆試驗紀錄？')) post('/api/exp', {id: tr.dataset.id, delete: true});
+});
+const RES = {done: ['agent 判定完成', 'ok'], stopped: ['操作者停止', 'warn'], stuck: ['卡住', 'warn'], gave_up: ['有放棄的種類', 'warn'], max_attempts: ['達嘗試上限', 'warn'], error: ['錯誤', 'bad']};
+async function loadExp(current) {
+  const {trials} = await (await fetch('/api/experiments')).json();
+  const by = new Map();
+  trials.forEach(t => { if (!by.has(t.weights)) by.set(t.weights, []); by.get(t.weights).push(t); });
+  const keys = [...by.keys()].sort((x, y) => (y === current) - (x === current) || by.get(y).at(-1).time.localeCompare(by.get(x).at(-1).time));
+  $('expOut').innerHTML = keys.length ? keys.map(k => {
+    const l = by.get(k), n = l.length, full = l.filter(t => t.done >= t.total).length;
+    const d = l.reduce((a, t) => a + t.done, 0), tot = l.reduce((a, t) => a + t.total, 0), sec = l.reduce((a, t) => a + t.seconds, 0) / n;
+    const fs = l.filter(t => t.done >= t.total), fsec = fs.length ? fs.reduce((a, t) => a + t.seconds, 0) / fs.length : null;
+    return `<div class="wsec"><h4>${esc(k)}${k === current ? '<span class="hint">目前選的權重</span>' : ''}</h4>
+      <div class="stats">
+        <div class="stat"><span>試驗次數</span><b>${n}</b></div>
+        <div class="stat"><span>全部完成的試驗</span><b>${full}/${n}</b><small>${(100 * full / n).toFixed(0)}%</small></div>
+        <div class="stat"><span>物品完成率</span><b>${d}/${tot}</b><small>${(100 * d / tot).toFixed(0)}%</small></div>
+        <div class="stat"><span>平均時間</span><b>${sec.toFixed(1)}</b><small>秒${fsec === null ? '' : `（全部完成的 ${fsec.toFixed(1)}）`}</small></div>
+      </div>
+      <table><thead><tr><th>#</th><th>開始時間</th><th>完成物品</th><th>總時間</th><th>指令次數</th><th>結束方式</th><th>規劃模型</th><th>備註</th><th></th></tr></thead><tbody>
+      ${l.map((t, i) => [t, i]).reverse().map(([t, i]) => { const r = RES[t.result] || [t.result, 'warn']; return `<tr data-id="${esc(t.id)}">
+        <td class="mono">${i + 1}</td><td class="mono" title="runs/${esc(t.id)}">${esc(t.time.slice(5, 16))}</td>
+        <td style="white-space:nowrap"><input class="cell n e-done" type="number" min="0" max="${t.total}" value="${t.done}"> / <input class="cell n e-total" type="number" min="1" max="50" value="${t.total}">${t.done !== t.auto_done ? `<span class="hint" title="Qwen 自動數到的數量"> 自動 ${t.auto_done}</span>` : ''}</td>
+        <td class="mono">${t.seconds.toFixed(1)} 秒</td><td class="mono">${t.attempts}</td>
+        <td><span class="tagr ${r[1]}" title="${esc(t.message)}">${r[0]}</span></td><td class="mono">${esc(t.planner)}</td>
+        <td><input class="cell note e-note" value="${esc(t.note)}" placeholder="—"></td><td><button class="btn quiet sm e-del" title="刪除這筆">✕</button></td></tr>`; }).join('')}
+      </tbody></table></div>`; }).join('') : '<div class="wsec hint">還沒有試驗紀錄。</div>';
+}
+$('bSet').onclick = () => $('settings').showModal();
+$('objRows').addEventListener('input', () => { $('objMsg').textContent = '尚未儲存'; $('objMsg').style.color = 'var(--warn)'; });
+$('objRows').addEventListener('click', e => { if (e.target.classList.contains('e-del')) { e.target.closest('tr').remove(); $('objMsg').textContent = '尚未儲存'; $('objMsg').style.color = 'var(--warn)'; } });
+$('bObjAdd').onclick = () => { const l = readRows(); l.push({label: '', name: ''}); editRows(l); $('objRows').lastElementChild.querySelector('.e-label').focus(); };
+$('bObjSave').onclick = () => saveObjects({objects: readRows()});
+$('bObjReset').onclick = () => confirm('還原成預設的五種？') && saveObjects({reset: true});
+$('bSetClose').onclick = () => $('settings').close();
+$('settings').addEventListener('click', e => { if (e.target === $('settings')) $('settings').close(); });
+const fixedHint = () => $('fixedHint').textContent = $('fixed').checked
+  ? '開：只處理下面清單裡的種類，其他東西一律忽略。判斷最穩、每輪最快。'
+  : '關：下面的清單只是起始清單，每次判斷都會多問「桌上還有什麼」；清單外的東西會加進來，由任務文字決定放哪個盒子。pi0.5 沒學過那些句子，不一定夾得起來；每輪判斷約 12 秒（固定時約 3 秒）。盒子、桌面、手臂這類名稱不會被加進來。';
+$('fixed').onchange = () => { localStorage.fixed = $('fixed').checked ? '' : 'off'; fixedHint(); };
+document.querySelectorAll('#settings input[type=number]').forEach(i => i.onchange = () => localStorage['o_' + i.id] = i.value);
+$('yolo').onchange = () => { localStorage.yolo = $('yolo').checked ? '1' : ''; yoloHint(); post('/api/yolo', {on: $('yolo').checked}); };
+const yoloHint = () => $('yoloHint').textContent = $('yolo').checked ? '開：不再詢問，直接執行' : '關：每個動作先問我';
+$('task').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('zoom').open && !$('settings').open) post('/api/stop'); });
+$('chat').addEventListener('click', e => {
+  if (e.target.tagName === 'IMG') { $('zoomImg').src = e.target.src; $('zoom').showModal(); }
+  if (e.target.dataset.act === 'approve') post('/api/approve');
+  if (e.target.dataset.act === 'stop') post('/api/stop');
+});
+$('zoom').onclick = () => $('zoom').close();
+const srvState = y => (servers.find(s => s.yaml === y) || {}).state || 'off';
+
+function chatHTML(a, tp, canAct) {
+  if (!a.task) return `<div class="empty"><h3>${canAct ? '告訴我要整理什麼' : '先連線手臂'}</h3>
+    ${canAct ? '在下面輸入任務後送出。我會看側面相機判斷桌上還有什麼，一次叫 pi0.5 夾一樣，直到桌面清空。' : '左邊選好權重並按「連線手臂」，就可以在這裡下任務。'}</div>`;
+  const parts = [`<div class="m user"><div class="bub">${esc(a.task)}</div></div>`];
+  const u = a.understanding;
+  if (u) {
+    const by = {};
+    Object.entries(u.goal).forEach(([k, v]) => { if (!u.skipped.includes(k)) (by[v] = by[v] || []).push(zh(k)); });
+    const lines = Object.entries(by).map(([pl, ks]) => `<b>${ks.map(esc).join('、')}</b> → ${esc(pl)}`);
+    let say = lines.length ? '我的理解：' + lines.join('；') + '。' : '這句任務裡我找不到要搬的東西。';
+    if (u.skipped.length && lines.length) say += `${u.skipped.map(k => esc(zh(k))).join('、')}不處理。`;
+    if (u.defaulted) say += `<div class="meta" style="margin-top:3px">任務沒有指定放哪裡，所以我照這個場景的預設指示來分：${esc(cfg.default_task)}</div>`;
+    parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="say" style="padding-top:4px">${say}</div></div></div>`);
+  } else if (tp === 'judging') parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="say" style="padding-top:4px"><span class="dots"><i></i><i></i><i></i></span> 正在理解任務…</div></div></div>`);
+  a.judges.forEach((x, i) => {
+    const last = i === a.judges.length - 1;
+    const on = Object.entries(x.where).filter(([, v]) => v === 'table').map(([k]) => zh(k));
+    const off = Object.entries(x.where).filter(([, v]) => v !== 'table' && v !== '?').map(([k]) => zh(k));
+    let say = on.length ? `桌上還有 <b>${on.map(esc).join('、')}</b>` : '桌上已經沒有清單內的東西';
+    if (off.length && on.length) say += `；${off.map(esc).join('、')}已不在桌上`;
+    const add = Object.entries(x.added || {});
+    if (add.length) say = `發現清單外的東西：${add.map(([k, v]) => `<b>${esc(k)}</b> → ${esc(v === 'any' || !v ? '不處理' : v)}`).join('、')}。` + say;
+    if ((x.dropped || []).length) say += `<span class="hint">（${x.dropped.map(esc).join('、')}連續幾次沒看到，從清單移除）</span>`;
+    say += '。';
+    let tool = '';
+    if (x.sentence) {
+      if (x.object) say += `下一步夾 <b>${esc(zh(x.object))}</b>，放到 ${esc(x.dest)}。`;
+      const st = last && tp === 'confirm' ? 'wait' : last && tp === 'executing' ? 'live' : '';
+      let r = '';
+      if (st === 'wait') r = `<div class="r">要執行這個動作嗎？<button class="btn pri sm" data-act="approve">執行</button><button class="btn sm" data-act="stop">停止</button></div>`;
+      else if (st === 'live') r = `<div class="r"><span class="spin"></span>pi0.5 執行中…</div>`;
+      else if (last && tp === 'homing') r = `<div class="r"><span class="spin"></span>${esc(x.result || '')}，回原位中…</div>`;
+      else if (x.result) r = `<div class="r">${esc(x.result)}</div>`;
+      tool = `<div class="tool ${st}"><div class="t"><span class="ic">▶</span><div><div class="nm">pi0.5</div><div class="sen">${esc(x.sentence)}</div></div></div>${r}</div>`;
+    } else if (x.action !== 'DONE' && x.result) tool = `<div class="tool"><div class="r">${esc(x.result)}</div></div>`;
+    parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="meta">第 ${x.n} 次判斷 · ${x.t} 秒 · Qwen ${x.seconds} 秒</div>
+      <div class="look"><img src="/runs/${a.run}/judge_${String(x.n).padStart(3, '0')}_third.jpg" alt="">
+      <div style="flex:1;min-width:0"><div class="say">${say}</div>${tool}
+      <details class="raw" data-n="${x.n}"><summary>Qwen 的原始回答</summary><pre>${esc(x.raw)}\n${esc(x.notes)}</pre></details></div></div></div></div>`);
+  });
+  if (tp === 'judging' && u) parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="say" style="padding-top:4px"><span class="dots"><i></i><i></i><i></i></span> 正在看桌面…</div></div></div>`);
+  if (a.result) parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="final ${a.result.ok ? 'ok' : a.result.error ? 'bad' : 'warn'}">${esc(a.result.message)}</div></div></div>`);
+  return parts;
+}
+
+async function refresh() {
+  let s;
+  try { s = await (await fetch(`/api/status?since=${since}&yaml=${encodeURIComponent($('model').value || '')}`)).json(); }
+  catch { $('phase').textContent = '連不到伺服器'; $('phase').className = 'pill bad'; return; }
+  if (s.servers) servers = s.servers;
+  const a = s.agent, ph = PHASE[a.phase] || [a.phase, ''];
+  $('phase').textContent = ph[0]; $('phase').className = 'pill ' + ph[1];
+  $('msg').textContent = a.message || ''; $('msg').title = a.message || '';
+  const d = s.devices, mark = (ok, t) => `<span class="${ok ? '' : 'no'}"><i></i>${t}</span>`;
+  $('dev').innerHTML = mark(d.arm && d.arm_writable, '手臂') + mark(d.third, '側面相機') + mark(d.wrist, '腕部相機')
+    + (d.others.length ? `<span class="no" title="${esc(d.others.join('\n'))}"><i></i>手臂被別的程式佔用</span>` : '');
+  const armOn = s.arm.state !== 'off' && s.arm.state !== 'error';
+  const busy = BUSY.includes(a.phase), manual = busy && a.mode === 'manual';
+  const tp = a.mode === 'task' ? a.phase : 'idle';               // the chat only follows agent runs
+  const canAct = armOn && ['ready','holding'].includes(s.arm.state) && !busy && a.phase !== 'connecting';
+  $('bConnect').disabled = armOn || a.phase === 'connecting' || d.others.length > 0;
+  $('bDisconnect').disabled = !armOn; $('model').disabled = armOn || a.phase === 'connecting';
+  $('bEnd').disabled = a.phase !== 'executing';
+  const taskBusy = busy && !manual;
+  $('bSend').disabled = !canAct && !taskBusy; $('bSend').classList.toggle('stop', taskBusy); $('bSend').textContent = taskBusy ? '■' : '↑';
+  $('bSend').title = taskBusy ? '停止任務' : '開始任務（Enter）';
+  $('task').disabled = busy; $('bFree').disabled = !canAct;
+  document.querySelectorAll('.pick .go').forEach(b => { b.disabled = !canAct; b.classList.toggle('live', manual && a.command === b.dataset.sentence); });
+  const ss = srvState($('model').value);
+  $('srvHint').innerHTML = `policy server：<b>${{off:'未啟動', loading:'載入中…', ready:'就緒'}[ss]}</b>`;
+  $('bSrv').textContent = ss === 'off' ? '只啟動 server' : '關閉 server';
+  // cameras
+  const live = s.telemetry && s.telemetry.age < 3;
+  if (live && !streaming) { for (const [id, c] of [['camThird','third'],['camWrist','wrist']]) { $(id).src = `/stream/${c}?` + Date.now(); $(id).hidden = false; } streaming = true; }
+  if (!live && streaming && !armOn) { streaming = false; $('camThird').hidden = $('camWrist').hidden = true; }
+  const j = s.telemetry && s.telemetry.state || {};
+  $('camMode').textContent = live ? (s.telemetry.mode === 'run' ? 'policy 執行中' : '靜止') : '';
+  $('joints').innerHTML = Object.entries(j).map(([k, v]) => `<span>${k.replace('shoulder_', 'sh_').replace('_flex', '').replace('wrist_', 'wr_')}<b>${v.toFixed(1)}</b></span>`).join('');
+  // current command
+  $('cmd').textContent = a.command || '—';
+  $('cmd').className = 'now' + (a.phase === 'executing' ? ' live' : a.phase === 'confirm' ? ' wait' : '');
+  const at = a.attempt || {};
+  if (a.phase === 'executing' && at.limit) {
+    $('bar').style.width = Math.min(100, 100 * at.seconds / at.limit) + '%';
+    $('att').innerHTML = `<span>${at.seconds} / ${at.limit} 秒</span><span>夾爪 ${at.gripper ?? '—'}</span><span class="${at.closed ? 'y' : ''}">${at.closed ? '✓ 夾過' : '尚未閉合'}</span>${at.regrasps ? `<span>重夾 ${at.regrasps} 次</span>` : ''}${at.released ? '<span class="y">✓ 已在容器上方放開</span>' : ''}`;
+  } else { $('bar').style.width = '0'; $('att').innerHTML = ''; }
+  // world chips
+  if (s.world.length) $('world').innerHTML = s.world.map(w => {
+    const here = w.where === 'table', gone = !here && w.where !== '?';
+    return `<span class="chip ${w.given_up ? 'bad' : here ? 'table' : gone ? 'gone' : ''}"><b>${esc(w.label)}</b>${w.given_up ? '放棄' : here ? '桌上' : gone ? '已收' : '—'}${w.attempts ? ' · ' + w.attempts + ' 次' : ''}</span>`; }).join('');
+  // chat
+  const key = JSON.stringify([a.task, a.run, tp, canAct, a.result, a.understanding, a.judges.map(x => [x.n, x.result, x.sentence])]);
+  if (key !== chatKey) {
+    chatKey = key;
+    const el = $('chat'), open = [...el.querySelectorAll('details[open]')].map(x => x.dataset.n);
+    const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 80;
+    const parts = chatHTML(a, tp, canAct);
+    if (typeof parts === 'string') { el.innerHTML = parts; shown = 0; }
+    else {
+      el.innerHTML = parts.join('');
+      [...el.children].forEach((c, i) => { if (i >= shown) c.classList.add('new'); });
+      shown = parts.length;
+    }
+    open.forEach(n => { const x = el.querySelector(`details[data-n="${n}"]`); if (x) x.open = true; });
+    if (stick) el.scrollTop = el.scrollHeight;
+  }
+  // experiment tab
+  const expRun = taskBusy && a.exp;
+  $('bExp').disabled = !canAct && !expRun; $('bExp').classList.toggle('danger', !!expRun); $('bExp').classList.toggle('pri', !expRun);
+  $('bExp').textContent = expRun ? '■ 停止這次試驗' : '開始一次試驗';
+  $('expTask').disabled = $('expTotal').disabled = busy;
+  const gone = s.world.filter(w => w.where !== 'table' && w.where !== '?').length;
+  $('expNow').className = 'exp-now' + (expRun ? ' live' : '');
+  $('expNow').innerHTML = expRun ? `<span class="spin"></span><span>試驗進行中</span><span>經過 <b>${a.elapsed ?? 0}</b> 秒</span><span>第 <b>${a.judges.length}</b> 次判斷</span><span>不在桌上的種類 <b>${gone}</b></span><span>${esc(a.command || a.message || '')}</span>`
+    : canAct ? '手臂待命中。擺好桌面後按「開始一次試驗」。' : busy ? '手臂正在執行別的工作。' : '先在左邊連線手臂。';
+  const wNow = (cfg.models.find(m => m.yaml === (s.arm.model || $('model').value)) || {}).model || '';
+  if (a.exp_v !== expV || wNow !== expWeights) {
+    if (!$('expOut').contains(document.activeElement)) { expV = a.exp_v; expWeights = wNow; loadExp(wNow); }
+  }
+  // manual test log
+  const mk = JSON.stringify(a.manual || []);
+  if (mk !== mlogKey) {
+    mlogKey = mk;
+    $('mlog').innerHTML = (a.manual || []).length ? [...a.manual].reverse().map(m => `<tr><td class="mono">${esc(m.time)}</td><td class="mono">${esc(m.model)}</td><td>${esc(m.sentence)}</td><td>${esc(m.result)}</td></tr>`).join('')
+      : '<tr><td colspan="4" class="hint">尚無紀錄</td></tr>';
+  }
+  // log
+  if (s.log.length) {
+    const el = $('log'), stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+    el.textContent += s.log.map(l => `${l[1]} ${l[2]}`).join('\n') + '\n';
+    if (el.textContent.length > 120000) el.textContent = el.textContent.slice(-80000);
+    if (stick) el.scrollTop = el.scrollHeight;
+  }
+  since = s.seq;
+}
+init();
+</script>
+</body>
+</html>

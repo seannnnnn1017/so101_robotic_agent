@@ -1,0 +1,16 @@
+{
+  "name": "start",
+  "joints": {
+    "shoulder_pan": 0.3516483516483517,
+    "shoulder_lift": -103.12087912087914,
+    "elbow_flex": 97.23076923076924,
+    "wrist_flex": 51.956043956043956,
+    "wrist_roll": 6.285714285714286,
+    "gripper": 50.0
+  },
+  "robot_id": "my_follower",
+  "port": "COM3",
+  "units": "degrees (gripper 0..100)",
+  "time": "2026-11-30T17:11:59",
+  "note": "restored the user's original start pose (saved 15:37, gripper 50)"
+}

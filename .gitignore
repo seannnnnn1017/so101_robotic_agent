@@ -1,0 +1,10 @@
+# written while running
+runs/
+servers/
+__pycache__/
+app.log
+.home_s
+objects.json
+experiments.json
+experiments_dry.json
+.secrets/

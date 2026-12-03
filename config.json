@@ -1,0 +1,23 @@
+{
+  "port": 8770,
+  "task": "Put the sharp objects in the red box and the other items in the blue basket",
+  "places": ["red box", "blue basket"],
+  "objects": [
+    {"name": "knife",        "label": "手術刀", "place": "red box",     "sentence": "Pick up the knife and place it in the red box"},
+    {"name": "syringe",      "label": "針筒",   "place": "red box",     "sentence": "Pick up the syringe and place it in the red box"},
+    {"name": "glass bottle", "label": "玻璃瓶", "place": "blue basket", "sentence": "Pick up the glass bottle and place it in the blue basket"},
+    {"name": "gauze",        "label": "紗布",   "place": "blue basket", "sentence": "Pick up the gauze and place it in the blue basket"},
+    {"name": "cotton ball",  "label": "棉球",   "place": "blue basket", "sentence": "Pick up the cotton ball and place it in the blue basket"}
+  ],
+  "ignore_words": ["box", "basket", "container", "bin", "tray", "table", "cloth", "drape", "mat", "sheet", "robot", "arm", "gripper", "wall", "label", "sticker"],
+  "vlm": {"backend": "ollama", "url": "http://127.0.0.1:11434", "model": "qwen3.8:27b", "models": ["qwen3.8:27b", "qwen3.5:9b"]},
+  "release_zones": {"red box": [29, 55], "blue basket": [55, 81]},
+  "server_dir": "~/pi05_inference",
+  "weights_dir": "~/Desktop/so101_pi05_finetune_20261201",
+  "default_yaml": "server_real500.yaml",
+  "arm": {"port": "/dev/ttyACM0", "id": "my_follower", "third_serial": "262422071527",
+          "wrist_cam": "/dev/v4l/by-id/usb-046d_C270_HD_WEBCAM_200901010001-video-index0",
+          "fps": 10, "interpolation": 3, "max_relative_target": 10, "refill_s": 3.0, "max_age_s": 8.0},
+  "timing": {"attempt_timeout_s": 45, "grip_delta": 12, "release_s": 1.0, "post_release_s": 2.0, "home_s": 1.5, "settle_s": 0.8,
+             "max_attempts": 20, "max_attempts_per_object": 6}
+}

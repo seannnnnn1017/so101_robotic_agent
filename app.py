@@ -1,0 +1,987 @@
+#!/usr/bin/env python3
+"""SO-101 robotic agent: the harness (planner/goal_planner.py) driving the REAL arm through a pi0.5 policy server.
+
+  ./start.sh        ->  http://<this machine's Tailscale address>:8770/
+
+One round of the loop, with the arm at its start pose:
+  judge    the side camera picture -> Qwen: which of the known kinds of object are still on the table
+           (nobody looks into the containers: a kind that is not on the table counts as put away)
+  choose   Qwen picks the next object among those still on the table; the program turns it into the sentence the
+           policy was trained on ("Pick up the knife and place it in the red box")
+  execute  /subtask <sentence> + /start on lerobot's interactive rollout; the attempt ends when the gripper has closed
+           and opened again, after a time limit, or when the operator ends it
+  home     /reset: lerobot returns the arm to its start pose; then the table is judged again
+The task is done when nothing of the known kinds is left on the table.
+
+The arm, cameras and policy servers are the ones ~/Desktop/thor_deploy uses (same calibration, start pose and rollout
+arguments); only one program can hold the arm, so this refuses to connect while another rollout is running.
+Listens on the Tailscale address and on localhost. There is no login: every device in the tailnet can open the page.
+"""
+import io
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import urllib.request
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / 'planner'))
+CFG = json.loads((HERE / 'config.json').read_text())
+DEFAULT_OBJECTS = json.loads(json.dumps(CFG['objects']))
+OBJ_FILE = HERE / 'objects.json'          # the kinds edited on the page (config.json keeps the defaults)
+if OBJ_FILE.is_file():
+    CFG['objects'] = json.loads(OBJ_FILE.read_text())
+
+
+TRAINED = {(o['name'], o['place']) for o in DEFAULT_OBJECTS}     # the (kind, container) pairs pi0.5 was trained on
+CFG['objects'] = [dict(name=o['name'], label=o.get('label') or o['name']) for o in CFG['objects']]   # a kind is only a name
+
+
+def say(obj, place):
+    """The one sentence form the policy was trained with."""
+    return f'Pick up the {obj} and place it in the {place}'
+
+
+def clean_objects(rows):
+    """The object list sent by the page -> validated list (raises ValueError with a message for the operator)."""
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 12:
+        raise ValueError('物件種類要有 1 到 12 種')
+    out = []
+    for r in rows:
+        name = ' '.join(re.findall(r'[a-z0-9-]+', str(r.get('name', '')).lower()))
+        if not name or len(name) > 40:
+            raise ValueError('英文名稱只能用英文字母、數字、空格，而且不能是空的')
+        if name in [o['name'] for o in out]:
+            raise ValueError(f'英文名稱重複：{name}')
+        out.append(dict(name=name, label=(str(r.get('label') or '').strip() or name)[:20]))
+    return out
+
+
+SERVER_DIR = Path(CFG['server_dir']).expanduser()
+WEIGHTS_DIR = Path(CFG['weights_dir']).expanduser()
+MY_SERVERS = HERE / 'servers'
+VENV_BIN = SERVER_DIR / 'venv' / 'bin'
+PREVIEW = Path('/dev/shm/so101_agent_dry' if os.environ.get('DRY_RUN') == '1' else '/dev/shm/so101_agent')
+RUNS = HERE / 'runs'
+ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+ARM = CFG['arm']
+
+
+def out(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+# ------------------------------------------------------------------ policy servers (one per weight)
+
+def load_models():
+    """Every server yaml in ~/pi05_inference and in ./servers; a checkpoint folder in the weights folder that has no
+    yaml yet gets one in ./servers (next free port), so a new weight only has to be copied into the weights folder."""
+    MY_SERVERS.mkdir(exist_ok=True)
+
+    def read(p):
+        t = p.read_text()
+        dep, ep, path = re.search(r'^deployment:\s*(\S+)', t, re.M), re.search(r'tcp/([^:\s\]]+):(\d+)', t), re.search(r'repo_or_path:\s*(\S+)', t)
+        if dep and ep and path:
+            return dict(yaml=p.name, dir=str(p.parent), deployment=dep[1], host=ep[1], port=int(ep[2]), path=path[1], model=Path(path[1]).name)
+    models = [m for m in (read(p) for p in [*sorted(SERVER_DIR.glob('*.yaml')), *sorted(MY_SERVERS.glob('*.yaml'))]) if m]
+    template = next((SERVER_DIR / m['yaml'] for m in models if m['dir'] == str(SERVER_DIR)), None)
+    if WEIGHTS_DIR.is_dir() and template is not None:
+        known = {os.path.realpath(m['path']) for m in models}
+        for d in sorted(WEIGHTS_DIR.iterdir()):
+            if (d / 'model.safetensors').is_file() and (d / 'config.json').is_file() and os.path.realpath(d) not in known:
+                port = max(m['port'] for m in models) + 1
+                name = re.sub(r'[^a-z0-9_]+', '_', d.name.lower())
+                t = template.read_text()
+                t = re.sub(r'^deployment:\s*\S+', f'deployment: so101_{name}', t, flags=re.M)
+                t = re.sub(r'repo_or_path:\s*\S+', f'repo_or_path: {d}', t)
+                t = re.sub(r'(tcp/[^:\s\]]+):\d+', rf'\g<1>:{port}', t)
+                p = MY_SERVERS / f'server_{name}.yaml'
+                p.write_text(f'# written by so101_robotic_agent/app.py for {d.name}\n' + t)
+                models.append(read(p))
+    return models
+
+
+def find_model(yaml):
+    return next((m for m in load_models() if m['yaml'] == yaml), None)
+
+
+def server_pid(m):
+    pids = out(['pgrep', '-f', f"lerobot-policy-server --config_path=(.*/)?{re.escape(m['yaml'])}$"]).split()
+    return int(pids[0]) if pids else None
+
+
+def server_log(m):
+    return Path(m['dir']) / f"{Path(m['yaml']).stem}.log"
+
+
+def server_state(m):
+    pid = server_pid(m)
+    if pid is None:
+        return 'off'
+    return 'ready' if f":{m['port']} " in out(['ss', '-ltn']) else 'loading'
+
+
+def start_server(m):
+    log = server_log(m)
+    if log.exists():
+        log.replace(log.with_name(log.name + '.prev'))
+    with open(log, 'wb') as f:          # its own session: it keeps running when this program stops
+        subprocess.Popen([str(VENV_BIN / 'lerobot-policy-server'), f"--config_path={m['yaml']}"], cwd=m['dir'], stdout=f,
+                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+# ------------------------------------------------------------------ the arm (lerobot's interactive rollout)
+
+STATE_RULES = [('Building rollout context', 'connecting'), ('Interactive rollout session', 'ready'), ('Rollout running —', 'running'),
+               ('Rollout run ended', 'holding'), ('Resetting — returning', 'resetting'), ('Robot reset —', 'ready'),
+               ('Robot paused —', 'ready'), ('Reset FAILED', 'holding'), ('Input stream closed', 'stopping'),
+               ('Interactive session ended', 'stopping')]
+LOG = deque(maxlen=1500)
+_seq = [0]
+_log_lock = threading.Lock()
+
+
+def log(text):
+    with _log_lock:
+        _seq[0] += 1
+        LOG.append((_seq[0], time.strftime('%H:%M:%S'), text))
+
+
+class Arm:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.state = 'off'      # off connecting ready running holding resetting stopping error
+        self.model = None
+        self.message = ''
+
+    @property
+    def active(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, m, task):
+        cams = ("{third: {type: intelrealsense, serial_number_or_name: '%s', width: 640, height: 480, fps: 30}, "
+                "wrist: {type: opencv, index_or_path: '%s', width: 640, height: 480, fps: 30, backend: 200}}") % (ARM['third_serial'], ARM['wrist_cam'])
+        cmd = [str(VENV_BIN / 'python'), str(HERE / 'rollout_agent.py'), '--inference.type=remote',
+               f"--inference.endpoint=tcp/{m['host']}:{m['port']}", f"--inference.deployment={m['deployment']}",
+               '--inference.mode=chunk', '--inference.chunk_merge=aligned', '--inference.semantics=so101-degrees-gripper-percent-v1',
+               f"--inference.refill_seconds={ARM['refill_s']}", f"--inference.max_observation_age_s={ARM['max_age_s']}",
+               '--inference.encoding=jpeg', '--inference.jpeg_quality=90', '--robot.type=so101_follower', f"--robot.port={ARM['port']}",
+               f"--robot.id={ARM['id']}", '--robot.use_degrees=true', f"--robot.max_relative_target={ARM['max_relative_target']}",
+               f'--robot.cameras={cams}', f"--fps={ARM['fps']}", f"--interpolation_multiplier={ARM['interpolation']}",
+               f'--task={task}', '--interactive=true', '--display_data=true']
+        env = dict(os.environ, PATH=f"{VENV_BIN}:{os.environ.get('PATH', '')}", VIRTUAL_ENV=str(VENV_BIN.parent),
+                   PREVIEW_DIR=str(PREVIEW), PYTHONUNBUFFERED='1')
+        with self.lock:
+            self.state, self.model, self.message = 'connecting', m, ''
+        log(f"$ rollout_agent.py  [{m['deployment']} @ {m['host']}:{m['port']}]")
+        self.proc = subprocess.Popen(cmd, cwd=HERE, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc):
+        for raw in proc.stdout:
+            line = ANSI.sub('', raw.rstrip('\n')).rstrip()
+            if not line.strip():
+                continue
+            log('  ' + line)
+            with self.lock:
+                if proc is not self.proc:
+                    continue
+                for key, state in STATE_RULES:
+                    if key in line:
+                        self.state = state
+                        break
+                if any(h in line for h in ('failed — shutting down', 'Traceback', 'Error:', 'Reset FAILED')):
+                    self.message = line.strip()
+        code = proc.wait()
+        with self.lock:
+            if proc is self.proc:
+                self.state = 'off' if code == 0 or self.state == 'stopping' else 'error'
+                if self.state == 'error' and not self.message:
+                    self.message = f'手臂程式結束（代碼 {code}），請看下方紀錄'
+        log(f'[手臂程式已結束，代碼 {code}]')
+
+    def send(self, *lines):
+        if not self.active:
+            raise RuntimeError('手臂沒有連線')
+        for line in lines:
+            log('> ' + line)
+            self.proc.stdin.write(line + '\n')
+        self.proc.stdin.flush()
+
+    def interrupt(self):
+        if self.active:
+            log('> Ctrl+C')
+            with self.lock:
+                self.state = 'stopping'
+            os.killpg(self.proc.pid, signal.SIGINT)
+
+    def wait_state(self, states, timeout, stop=None):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self.state in states:
+                return True
+            if not self.active or (stop is not None and stop()):
+                return False
+            time.sleep(0.1)
+        return False
+
+
+class FakeArm(Arm):
+    """DRY_RUN=1: no robot, no policy. The pictures are DRY_RUN_IMAGE (a still), every /start 'runs' for 6 s with the
+    gripper closing and opening. For checking the loop, the planner model and the page without moving anything."""
+
+    def start(self, m, task):
+        self.model, self.state, self.message, self._alive, self._t_run = m, 'connecting', '', True, None
+        self.proc = type('P', (), {'poll': lambda s: None if self._alive else 0, 'pid': -1})()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        PREVIEW.mkdir(parents=True, exist_ok=True)
+        img = Path(os.environ.get('DRY_RUN_IMAGE', HERE / 'real_third.jpg')).read_bytes()
+        time.sleep(1.0)
+        self.state, n = 'ready', 0
+        while self._alive:
+            n += 1
+            run = self.state == 'running'
+            el = time.time() - self._t_run if run and self._t_run else 0.0
+            # grasp, slip and open over the table at 3 s, grasp again, carry to the red box, release at 7 s
+            g = 50.0 if not run else (80.0 if el < 1.5 else 20.0 if el < 3.0 else 70.0 if el < 4.5 else 20.0 if el < 7.0 else 70.0)
+            pan = 40.0 if run and el >= 6.0 else 0.0
+            for c in ('third', 'wrist'):
+                (PREVIEW / f'{c}.jpg').write_bytes(img)
+            (PREVIEW / 'state.json').write_text(json.dumps(dict(state=dict(gripper=g, shoulder_pan=pan), action={}, t=time.time(), n=n, mode='run' if run else 'idle')))
+            time.sleep(0.1)
+        self.state = 'off'
+
+    def send(self, *lines):
+        for line in lines:
+            log('> ' + line + '   [dry run]')
+            if line == '/start':
+                self._t_run, self.state = time.time(), 'running'
+            elif line == '/reset':
+                self.state = 'resetting'
+                threading.Timer(1.5, lambda: setattr(self, 'state', 'ready')).start()
+            elif line == '/stop':
+                self._alive = False
+
+    def interrupt(self):
+        self._alive = False
+
+
+DRY = os.environ.get('DRY_RUN') == '1'
+ARMP = FakeArm() if DRY else Arm()
+
+
+def telemetry():
+    try:
+        info = json.loads((PREVIEW / 'state.json').read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    info['age'] = round(time.time() - info.pop('t', 0), 2)
+    return info
+
+
+def other_arm_users():
+    """Another program holding the arm (thor_deploy's panel, a terminal rollout, arm_pose.py)."""
+    mine = ARMP.proc.pid if ARMP.active else -1
+    rows = []
+    for line in out(['pgrep', '-af', r'lerobot-rollout|rollout_preview\.py|rollout_agent\.py|arm_pose\.py|lerobot-record|lerobot-teleoperate']).splitlines():
+        pid, _, rest = line.partition(' ')
+        if int(pid) not in (mine, os.getpid()) and 'pgrep' not in rest:
+            rows.append(f'{pid} {rest[:80]}')
+    return rows
+
+
+# ------------------------------------------------------------------ experiment records (the 實驗 tab)
+# One row per trial: which weights, how many of the things on the table were put away, how long the whole run took.
+EXP_FILE = HERE / ('experiments_dry.json' if DRY else 'experiments.json')
+_exp_lock = threading.Lock()
+try:
+    EXPS = json.loads(EXP_FILE.read_text())
+except (OSError, ValueError):
+    EXPS = []
+_exp_v = [0]
+
+
+def exp_write():
+    tmp = EXP_FILE.with_name(EXP_FILE.name + '.tmp')
+    tmp.write_text(json.dumps(EXPS, indent=1, ensure_ascii=False))
+    os.replace(tmp, EXP_FILE)
+    _exp_v[0] += 1
+
+
+EXP_COLS = ('id', 'time', 'weights', 'yaml', 'planner', 'task', 'done', 'total', 'seconds', 'attempts', 'result', 'auto_done', 'auto_total',
+            'fixed_objects', 'note', 'message')
+
+
+def exp_csv():
+    import csv
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(EXP_COLS)
+    with _exp_lock:
+        for r in EXPS:
+            w.writerow([r.get(c, '') for c in EXP_COLS])
+    return ('\ufeff' + buf.getvalue()).encode()
+
+
+# ------------------------------------------------------------------ the harness loop
+
+class Agent:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.phase = 'idle'       # idle connecting ready judging confirm executing homing done stopped error
+        self.message = ''
+        self.stop_flag = threading.Event()
+        self.approve = threading.Event()
+        self.end_attempt = threading.Event()
+        self.thread = None
+        self.planner = None
+        self.run_dir = None
+        self.judges = []          # [{n, t, where, raw, notes, action, sentence, result, seconds}]
+        self.command = ''
+        self.attempts = {}
+        self.given_up = []
+        self.opts = {}
+        self.t0 = 0.0
+        self.attempt_info = {}
+        self.task = ''
+        self.mode = ''            # 'task' (agent run) or 'manual' (one sentence straight to the policy)
+        self.result = None        # how the last agent run ended: {ok, error, message}
+        self.manual_log = []
+        self.understanding = None  # what the task text was taken to mean: {goal, defaulted, skipped}
+        self.exp = None           # this run is a recorded trial: {total: things on the table at the start, or None}
+
+    @property
+    def busy(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def set(self, phase, message=None):
+        with self.lock:
+            self.phase = phase
+            if message is not None:
+                self.message = message
+        log(f'[{phase}] {message or ""}')
+
+    # ---- connect: devices, policy server, start pose, rollout session
+    def connect(self, m):
+        if self.busy or ARMP.active:
+            raise RuntimeError('已經連線或正在執行')
+        self.stop_flag.clear()
+        self.thread = threading.Thread(target=self._connect, args=(m,), daemon=True)
+        self.thread.start()
+
+    def _connect(self, m):
+        try:
+            self.set('connecting', '檢查手臂與相機')
+            if DRY:
+                ARMP.start(m, '')
+                ARMP.wait_state(('ready',), 10)
+                return self.set('ready', '[DRY RUN] 沒有手臂、沒有 policy：畫面是靜態圖，每個指令假裝執行 6 秒')
+            users = other_arm_users()
+            if users:
+                raise RuntimeError('手臂正被另一個程式使用，請先在那邊結束連線：' + '；'.join(users))
+            if not os.path.exists(ARM['port']):
+                raise RuntimeError(f"找不到手臂（{ARM['port']}），請確認 USB 線和手臂電源")
+            if not os.access(ARM['port'], os.W_OK):
+                raise RuntimeError(f"沒有手臂 port 的權限：sudo chmod 666 {ARM['port']}")
+            if not (Path.home() / '.cache/huggingface/lerobot/calibration/robots/so_follower' / f"{ARM['id']}.json").is_file():
+                raise RuntimeError('找不到手臂校正檔，請先執行 ~/Desktop/thor_deploy/install_calibration.sh（不要重新校正）')
+            if not os.path.exists(ARM['wrist_cam']):
+                raise RuntimeError('找不到手腕相機（C270）')
+            if server_state(m) == 'off':
+                self.set('connecting', f"啟動 policy server：{m['model']}（約 3 分鐘）")
+                start_server(m)
+            t0 = time.time()
+            while (s := server_state(m)) != 'ready':
+                if self.stop_flag.is_set():
+                    raise RuntimeError('已取消')
+                if s == 'off' and time.time() - t0 > 20:
+                    raise RuntimeError('policy server 載入失敗，請看它的 log：' + str(server_log(m)))
+                self.set('connecting', f"等待 policy server 就緒：{m['model']}（{time.time() - t0:.0f} 秒）") if int(time.time() - t0) % 10 == 0 else None
+                time.sleep(1)
+            self.set('connecting', '手臂移到起始姿勢')
+            r = subprocess.run([str(VENV_BIN / 'python'), str(HERE / 'arm_pose.py'), 'goto', '--port', ARM['port'], '--id', ARM['id']],
+                               capture_output=True, text=True, cwd=HERE)
+            for line in (r.stdout + r.stderr).strip().splitlines()[-4:]:
+                log('  ' + line)
+            if r.returncode != 0:
+                raise RuntimeError('無法移到起始姿勢，請檢查手臂電源')
+            self.set('connecting', '連線到 policy server')
+            ARMP.start(m, say(CFG['objects'][0]['name'], CFG['places'][0]))
+            if not ARMP.wait_state(('ready',), 180, self.stop_flag.is_set):
+                raise RuntimeError(ARMP.message or '手臂連線失敗，請看下方紀錄')
+            self.set('ready', f"已連線：{m['model']}。手臂在起始姿勢，尚未開始任務")
+        except Exception as e:                                           # noqa: BLE001
+            self.set('error', str(e) or type(e).__name__)
+
+    # ---- one task
+    def run(self, task, objects, opts, exp=None):
+        if self.busy:
+            raise RuntimeError('正在執行中')
+        if not ARMP.active or ARMP.state not in ('ready', 'holding'):
+            raise RuntimeError('手臂還沒連線就緒')
+        self.stop_flag.clear(); self.approve.clear(); self.end_attempt.clear()
+        self.opts = {**CFG['timing'], **opts}
+        (HERE / '.home_s').write_text(str(self.opts['home_s']))
+        self.exp = exp
+        self.thread = threading.Thread(target=self._run, args=(task, objects), daemon=True)
+        self.thread.start()
+
+    # ---- pi0.5 alone: one sentence, no planner
+    def manual(self, name, opts, sentence='', place=None):
+        if self.busy:
+            raise RuntimeError('正在執行中')
+        if not ARMP.active or ARMP.state not in ('ready', 'holding'):
+            raise RuntimeError('手臂還沒連線就緒')
+        sentence = ' '.join(str(sentence or '').split())[:200]        # typed by the operator: one line, as is
+        if sentence:
+            obj = dict(sentence=sentence)
+        elif any(x['name'] == name for x in CFG['objects']) and place in CFG['places']:
+            obj = dict(sentence=say(name, place))
+        else:
+            raise RuntimeError('沒有這個物件或容器')
+        self.stop_flag.clear(); self.end_attempt.clear()
+        self.opts = {**CFG['timing'], **opts}
+        (HERE / '.home_s').write_text(str(self.opts['home_s']))
+        self.thread = threading.Thread(target=self._manual, args=(obj['sentence'],), daemon=True)
+        self.thread.start()
+
+    def _manual(self, sent):
+        try:
+            end = None
+            with self.lock:
+                self.command, self.attempt_info, self.mode = sent, {}, 'manual'
+            self.set('executing', '[單獨測試 pi0.5] ' + sent)
+            ARMP.send(f'/subtask {sent}', '/start')
+            if not ARMP.wait_state(('running',), 20, self.stop_flag.is_set) and not self.stop_flag.is_set():
+                raise RuntimeError(ARMP.message or 'policy 沒有開始執行')
+            end = self._watch(self.opts)
+            self.set('homing', f'單獨測試結束（{end}），手臂回起始姿勢')
+            if not self.stop_flag.is_set():
+                ARMP.send('/reset')
+            ARMP.wait_state(('resetting',), 5)
+            if not ARMP.wait_state(('ready',), 60):
+                raise RuntimeError(ARMP.message or '手臂沒有回到起始姿勢，請檢查手臂')
+            self.set('ready', f'單獨測試結束（{end}）：{sent}')
+        except Exception as e:                                           # noqa: BLE001
+            self.set('error', str(e) or type(e).__name__)
+        finally:
+            with self.lock:
+                self.command = ''
+                self.manual_log.append(dict(time=time.strftime('%H:%M:%S'), sentence=sent, result=end or self.message,
+                                            model=ARMP.model['model'] if ARMP.model else ''))
+
+    def frames(self, max_age=0.8, timeout=10.0):
+        """The newest side and wrist pictures, taken with the arm idle (not older than max_age)."""
+        import numpy as np
+        from PIL import Image
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            tel = telemetry()
+            if tel and tel.get('mode') == 'idle' and tel['age'] < max_age:
+                try:
+                    raw = {c: (PREVIEW / f'{c}.jpg').read_bytes() for c in ('third', 'wrist')}
+                    return {c: np.asarray(Image.open(io.BytesIO(b)).convert('RGB')) for c, b in raw.items()}, raw
+                except (FileNotFoundError, OSError):
+                    pass
+            time.sleep(0.1)
+        raise RuntimeError('拿不到手臂靜止時的相機畫面')
+
+    def sentence(self, obj, dest):
+        """The sentence the policy was trained on for this kind of object; a destination it was not trained with is
+        still said in the same form."""
+        return say(obj, dest), (obj, dest) in TRAINED
+
+    def _run(self, task, objects):
+        from goal_planner import GoalPlanner
+        o = self.opts
+        self.run_dir = RUNS / time.strftime('%Y%m%d_%H%M%S')
+        self.run_dir.mkdir(parents=True)
+        with self.lock:
+            self.judges, self.attempts, self.given_up, self.command, self.attempt_info = [], {}, [], '', {}
+            self.task, self.mode, self.result, self.understanding = task, 'task', None, None
+        vlm = dict(CFG['vlm'], model=o.get('vlm_model') or CFG['vlm']['model'])
+        if vlm['backend'] == 'ollama':            # memory is tight on this machine: only the chosen planner model stays loaded
+            for other in vlm.get('models', []):
+                if other != vlm['model']:
+                    try:
+                        urllib.request.urlopen(urllib.request.Request(vlm['url'] + '/api/generate', data=json.dumps(dict(model=other, keep_alive=0)).encode(),
+                                                                      headers={'Content-Type': 'application/json'}), timeout=20).read()
+                    except Exception:                                    # noqa: BLE001
+                        pass
+        p = self.planner = GoalPlanner(task=task, url=vlm['url'], backend=vlm['backend'], model=vlm['model'], objects=list(objects),
+                                       places=tuple(CFG['places']), views='ext', top_view=False, order='llm', parse='quote',
+                                       dynamic=not o.get('fixed_objects', True), others_add_known=False, skill_stats=True,
+                                       absent_is_done=True)
+        p.confirm_n = 1
+        # fixed_objects off: the five kinds are only the starting list. Every judgement also asks "what else is on the
+        # table"; a thing outside the list is added (seen once is enough: the picture is still) and gets its container
+        # from the task text; a thing added this way that is not listed 3 times in a row is dropped again.
+        p.add_n, p.reinv_every_s, p._last_reinv = 1, 0.0, -1e9
+        # ... but never the containers, the table or the robot (the model does list "red container" as a thing)
+        ban = set(CFG.get('ignore_words', []))
+        names0 = p._inv_names
+        p._inv_names = lambda v: [n for n in names0(v) if not ban & set(re.findall(r'[a-z]+', n.lower()))]
+        p.view_names = ('side camera', 'wrist camera')
+        self.t0 = time.time()
+        meta = dict(task=task, objects=list(objects), places=CFG['places'], vlm=vlm, model=ARMP.model, opts=o, started=time.strftime('%Y-%m-%dT%H:%M:%S'))
+        (self.run_dir / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False))
+        result, n_attempts = 'stopped', 0
+        try:
+            # ---- what does the task ask for: the planner model reads the task text and gives every kind a container
+            # (or none). A task that names no container at all ("clean up the table") parses to "nothing has to go
+            # anywhere" and used to be declared done at once; such a task is read again as the scene's standing
+            # instruction (config.json 'task': sharps to the red box, the rest to the blue basket), so it is still
+            # the model that decides which kind goes where. No per-kind container is stored anywhere.
+            self.set('judging', '理解任務')
+            p.parse_task()
+            defaulted = not any(p.goal.get(x) in CFG['places'] for x in p.objects)
+            if defaulted:
+                p.task = CFG['task']          # things found later are sorted by the same instruction
+                p.parse_task()
+            forbidden = {x for c in p.constraints if c['type'] == 'forbid' for x in c.get('objects', [])}
+            if not any(p.goal.get(x) in CFG['places'] and x not in forbidden for x in p.objects):
+                raise RuntimeError('看不出這個任務要把東西放到哪裡，請寫明容器（' + ' / '.join(CFG['places']) + '）')
+            with self.lock:
+                self.understanding = dict(goal={x: p.goal.get(x) for x in p.objects}, defaulted=defaulted,
+                                          skipped=[x for x in p.objects if p.goal.get(x) not in CFG['places'] or x in forbidden])
+            log(f'[goal] {self.understanding}')
+            while not self.stop_flag.is_set():
+                # ---- judge (arm at its start pose)
+                k = len(self.judges) + 1
+                self.set('judging', f'第 {k} 次判斷：看桌面')
+                img, raw = self.frames()
+                for c, b in raw.items():
+                    (self.run_dir / f'judge_{k:03d}_{c}.jpg').write_bytes(b)
+                t = time.time()
+                before = set(p.objects)
+                ps = p.plan(img['third'], img['wrist'], k, time.time() - self.t0, self.command)
+                j = dict(n=k, t=round(time.time() - self.t0, 1), raw=' '.join(ps.raw.split()), notes=ps.reasoning, action=ps.action,
+                         where={x: p.confirmed.get(x, '?') for x in p.objects}, goal=dict(p.goal), seconds=round(time.time() - t, 1))
+                j['added'] = {x: p.goal.get(x) for x in p.objects if x not in before}
+                j['dropped'] = [x for x in before if x not in p.objects]
+                with self.lock:
+                    self.judges.append(j)
+                self._save()
+                if ps.action == 'DONE':
+                    result = 'done'
+                    break
+                if not ps.action or p.current is None:
+                    j['result'] = '沒有可做的動作，稍後再看'
+                    if sum(1 for x in self.judges[-3:] if not x['action']) >= 3:
+                        result = 'stuck'
+                        break
+                    time.sleep(2)
+                    continue
+                obj, dest = p.alias.get(p.current[0], p.current[0]), p.current[1]
+                if dest not in CFG['places']:
+                    j['result'] = f'規劃器要求「{ps.action}」，policy 沒有這種動作，略過'
+                    p.goal[p.current[0]] = 'any'; p.current = None
+                    continue
+                if self.attempts.get(obj, 0) >= o['max_attempts_per_object']:
+                    j['result'] = f'{obj} 已嘗試 {self.attempts[obj]} 次仍在桌上，放棄這一種'
+                    self.given_up.append(obj)
+                    p.goal[p.current[0]] = 'any'; p.current = None
+                    continue
+                if n_attempts >= o['max_attempts']:
+                    result = 'max_attempts'
+                    break
+                sent, trained = self.sentence(obj, dest)
+                j['sentence'] = sent
+                j['object'], j['dest'] = obj, dest
+                with self.lock:
+                    self.command = sent
+                # ---- confirm (step mode): the arm does not move until the operator agrees
+                if o.get('step_mode'):
+                    self.approve.clear()
+                    self.set('confirm', f'等待確認：{sent}' + ('' if trained else '（這個組合不在訓練資料裡）'))
+                    while not self.approve.is_set() and not self.stop_flag.is_set() and o.get('step_mode'):   # YOLO switched on: go
+                        time.sleep(0.1)
+                    if self.stop_flag.is_set():
+                        break
+                # ---- execute
+                n_attempts += 1
+                self.attempts[obj] = self.attempts.get(obj, 0) + 1
+                self.end_attempt.clear()
+                self.set('executing', sent)
+                ARMP.send(f'/subtask {sent}', '/start')
+                if not ARMP.wait_state(('running',), 20, self.stop_flag.is_set):
+                    if self.stop_flag.is_set():
+                        break
+                    raise RuntimeError(ARMP.message or 'policy 沒有開始執行')
+                end = self._watch(o, dest)
+                j['result'] = end
+                # ---- home
+                self.set('homing', f'這次嘗試結束（{end}），手臂回起始姿勢')
+                if not self.stop_flag.is_set():          # stop() has already sent /reset
+                    ARMP.send('/reset')
+                ARMP.wait_state(('resetting',), 5)
+                if not ARMP.wait_state(('ready',), 60):
+                    raise RuntimeError(ARMP.message or '手臂沒有回到起始姿勢，請檢查手臂')
+                time.sleep(o['settle_s'])
+                self._save()
+            if self.stop_flag.is_set():
+                result = 'stopped'
+        except Exception as e:                                           # noqa: BLE001
+            import traceback
+            log(traceback.format_exc())
+            result = 'error: ' + (str(e) or type(e).__name__)
+        seconds = round(time.time() - self.t0, 1)            # task sent -> last judgement (the final return move is not counted)
+        # leave the arm at its start pose, holding
+        try:
+            if ARMP.active and ARMP.state in ('running', 'holding'):
+                ARMP.send('/reset')
+                ARMP.wait_state(('ready',), 60)
+        except Exception:                                                # noqa: BLE001
+            pass
+        left = [x for x in (self.planner.objects if self.planner else []) if self.planner.confirmed.get(x) == 'table']
+        msg = {'done': '完成：桌上已沒有清單內的物件', 'stopped': '已停止', 'stuck': '停止：連續三次沒有可做的動作',
+               'max_attempts': f"停止：已達嘗試次數上限 {o['max_attempts']}"}.get(result, result)
+        if self.given_up:
+            msg += f"；放棄的種類：{', '.join(self.given_up)}"
+        if result != 'done' and left:
+            msg += f"；仍在桌上：{', '.join(left)}"
+        with self.lock:
+            self.command = ''
+            self.result = dict(ok=result == 'done', error=result.startswith('error'), message=msg)
+        self._save(result=result, message=msg, seconds=seconds)
+        if self.exp is not None:
+            # counted from the judgements: everything that was seen on the table at some point and is not there at the
+            # end. The model cannot see into the containers, so the operator can correct the number on the page.
+            seen = {x for jj in self.judges for x, w in jj['where'].items() if w == 'table'}
+            auto_done = len(seen - set(left))
+            total = self.exp.get('total') or len(seen)
+            rec = dict(id=self.run_dir.name, time=time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.t0)),
+                       weights=ARMP.model['model'] if ARMP.model else '?', yaml=ARMP.model['yaml'] if ARMP.model else '',
+                       planner=vlm['model'], task=task, done=min(auto_done, total), total=total, seconds=seconds, attempts=n_attempts,
+                       result='gave_up' if result == 'done' and self.given_up else result.split(':')[0], auto_done=auto_done, auto_total=len(seen), fixed_objects=bool(o.get('fixed_objects', True)),
+                       note='', message=msg)
+            with _exp_lock:
+                EXPS.append(rec)
+                exp_write()
+            log(f"[experiment] {rec['weights']}: {rec['done']}/{rec['total']} in {seconds} s ({rec['result']})")
+        self.set('done' if result == 'done' else ('error' if result.startswith('error') else 'stopped'), msg)
+
+    def _watch(self, o, dest=None):
+        """Until the attempt is over: the gripper closed and opened again OVER A CONTAINER (and post_release_s passed),
+        the time limit, the operator, or a stop. Returns the reason.
+
+        Opening the jaws is not by itself the end: when the object slips the policy opens them and grasps again, and
+        ending there cut the retry short. In the 500 real episodes (482 with a clear release) the shoulder_pan angle
+        at the final release is 35..47 deg over the red box and 58..75 over the blue basket, while every grasp
+        (-37..26) and all 85 mid-episode re-grasp openings are below that; so a release counts only when shoulder_pan
+        is inside config.json 'release_zones'. An opening anywhere else is counted as a re-grasp and the attempt goes on.
+        (The zones follow where the containers stood in the training data: move the containers, change the zones.)"""
+        t0 = time.time()
+        hi = lo = None
+        closed = False
+        opened_at = None
+        regrasps, over = 0, None
+        zones = CFG.get('release_zones') or {}
+
+        def over_box(pan):
+            if not zones or not o.get('release_over_box', True) or pan is None:
+                return 'any'
+            if pan < min(z[0] for z in zones.values()):
+                return None
+            return next((b for b, z in sorted(zones.items(), key=lambda kv: kv[1][1]) if pan < z[1]), max(zones, key=lambda b: zones[b][1]))
+        while True:
+            time.sleep(0.05)
+            el = time.time() - t0
+            tel = telemetry()
+            g = (tel or {}).get('state', {}).get('gripper')
+            if g is not None:
+                hi = g if hi is None else max(hi, g)
+                if not closed and hi - g >= o['grip_delta']:
+                    closed, lo = True, g
+                if closed:
+                    lo = min(lo, g)
+                    if g - lo >= o['grip_delta']:
+                        if opened_at is None:
+                            box = over_box((tel or {}).get('state', {}).get('shoulder_pan'))
+                            if box is None:                  # opened over the table: dropped it / letting go to grasp again
+                                regrasps += 1
+                                closed, hi, lo = False, g, None
+                            else:
+                                opened_at, over = time.time(), box
+                    else:
+                        opened_at = None
+            with self.lock:
+                self.attempt_info = dict(seconds=round(el, 1), gripper=None if g is None else round(g, 1), closed=closed,
+                                         released=opened_at is not None, limit=o['attempt_timeout_s'], regrasps=regrasps)
+            if self.stop_flag.is_set():
+                return '操作者停止'
+            if self.end_attempt.is_set():
+                return '操作者結束這次嘗試'
+            if opened_at is not None and time.time() - opened_at >= o['release_s'] + o['post_release_s']:
+                where = '夾爪已放開' if over == 'any' else f'在 {over} 上方放開'
+                wrong = f'，指令是 {dest}' if dest in zones and over in zones and over != dest else ''
+                return f'{where}（{el:.0f} 秒' + (f'，中途重夾 {regrasps} 次' if regrasps else '') + wrong + '）'
+            if el >= o['attempt_timeout_s']:
+                return f"逾時 {o['attempt_timeout_s']:.0f} 秒" + (f'（重夾 {regrasps} 次，沒有在容器上方放開）' if regrasps else '（夾過但沒放開）' if closed else '（夾爪沒有閉合）')
+            if not ARMP.active or ARMP.state not in ('running',):
+                if ARMP.state == 'holding':
+                    return 'policy 自行結束'
+                raise RuntimeError(ARMP.message or '手臂程式中斷')
+
+    def _save(self, **extra):
+        if self.run_dir:
+            (self.run_dir / 'history.json').write_text(json.dumps(dict(judges=self.judges, attempts=self.attempts, given_up=self.given_up,
+                                                                       **extra), indent=2, ensure_ascii=False))
+
+    def stop(self):
+        self.stop_flag.set()
+        if ARMP.active and ARMP.state == 'running':
+            ARMP.send('/reset')
+
+    def world(self):
+        p = self.planner
+        if p is None:
+            return []
+        label = {x['name']: x.get('label', '') for x in CFG['objects']}
+        return [dict(name=x, label=label.get(x) or x, where=p.confirmed.get(x, '?'), goal=p.goal.get(x, '?'), attempts=self.attempts.get(x, 0),
+                     given_up=x in self.given_up) for x in p.objects]
+
+
+AGENT = Agent()
+
+
+def status(since, yaml):
+    models = load_models()
+    m = next((x for x in models if x['yaml'] == yaml), None) or (models[0] if models else None)
+    with AGENT.lock:
+        a = dict(task=AGENT.task, understanding=AGENT.understanding, mode=AGENT.mode, result=AGENT.result, manual=AGENT.manual_log[-30:], phase=AGENT.phase, message=AGENT.message, command=AGENT.command, judges=AGENT.judges[-40:], attempt=AGENT.attempt_info,
+                 exp=AGENT.exp is not None, exp_v=_exp_v[0], opts=AGENT.opts, run=AGENT.run_dir.name if AGENT.run_dir else None, elapsed=round(time.time() - AGENT.t0, 0) if AGENT.busy and AGENT.t0 else None)
+    if a['phase'] == 'ready' and not ARMP.active:
+        a['phase'] = 'idle'
+    with _log_lock:
+        lines = [list(x) for x in LOG if x[0] > since][-300:]
+        seq = _seq[0]
+    return dict(agent=a, world=AGENT.world(), arm=dict(state=ARMP.state if ARMP.active or ARMP.state == 'error' else 'off', message=ARMP.message,
+                                                        model=ARMP.model['yaml'] if ARMP.model and ARMP.active else None),
+                servers=[dict(yaml=x['yaml'], state=server_state(x)) for x in models] if since == 0 or int(time.time()) % 3 == 0 else None,
+                devices=dict(arm=os.path.exists(ARM['port']), arm_writable=os.access(ARM['port'], os.W_OK), wrist=os.path.exists(ARM['wrist_cam']),
+                             third=any(Path('/dev/v4l/by-id').glob('*RealSense*')), others=other_arm_users() if not (ARMP.active or DRY) else []),
+                telemetry=telemetry(), log=lines, seq=seq, selected=m['yaml'] if m else None)
+
+
+# ------------------------------------------------------------------ HTTP
+
+HOSTS = set()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype):
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):     # the page went away (reload, closed tab) before the reply was sent
+            self.close_connection = True
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+
+    def _ok(self):          # pages served under another host name are refused (DNS rebinding)
+        return self.headers.get('Host', '') in HOSTS
+
+    def do_GET(self):
+        if not self._ok():
+            return self._json({'error': 'forbidden'}, 403)
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path in ('/', '/index.html'):
+            self._send(200, (HERE / 'index.html').read_bytes(), 'text/html; charset=utf-8')
+        elif u.path == '/api/config':
+            self._json(dict(task=CFG['task'], objects=CFG['objects'], places=CFG['places'], timing=CFG['timing'], vlm=CFG['vlm'],
+                            models=load_models(), trained=sorted(TRAINED), default_task=CFG['task'], default_yaml=CFG.get('default_yaml'), weights_dir=str(WEIGHTS_DIR)))
+        elif u.path == '/api/status':
+            self._json(status(int(q.get('since', ['0'])[0]), q.get('yaml', [''])[0]))
+        elif u.path == '/api/experiments':
+            with _exp_lock:
+                self._json(dict(trials=list(EXPS)))
+        elif u.path == '/api/experiments.csv':
+            self.send_response(200)
+            body = exp_csv()
+            self.send_header('Content-Type', 'text/csv; charset=utf-8')
+            self.send_header('Content-Disposition', f'attachment; filename="so101_experiments_{time.strftime("%Y%m%d_%H%M")}.csv"')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif (mt := re.fullmatch(r'/stream/(third|wrist)', u.path)):
+            self._stream(mt[1])
+        elif (mt := re.fullmatch(r'/runs/([\w]+)/(judge_\d+_(?:third|wrist)\.jpg)', u.path)) and (RUNS / mt[1] / mt[2]).is_file():
+            self._send(200, (RUNS / mt[1] / mt[2]).read_bytes(), 'image/jpeg')
+        else:
+            self._json({'error': 'not found'}, 404)
+
+    def do_POST(self):
+        if not self._ok() or self.headers.get('X-Panel') != '1':      # the header makes browsers refuse cross-site requests
+            return self._json({'error': 'forbidden'}, 403)
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+            path = urlparse(self.path).path
+            if path == '/api/connect':
+                m = find_model(body.get('yaml'))
+                if m is None:
+                    return self._json({'error': '沒有這個權重'}, 400)
+                AGENT.connect(m)
+            elif path == '/api/run':
+                names = [x['name'] for x in CFG['objects']]
+                objects = [x for x in body.get('objects', []) if x in names]
+                task = str(body.get('task') or '').strip()
+                if not objects or not task:
+                    return self._json({'error': '任務文字和物件清單不能是空的'}, 400)
+                flags = ('step_mode', 'fixed_objects', 'release_over_box')
+                opts = {k: (bool(v) if k in flags else float(v)) for k, v in (body.get('opts') or {}).items() if k in {*CFG['timing'], *flags}}
+                if (body.get('opts') or {}).get('vlm_model') in CFG['vlm'].get('models', []):
+                    opts['vlm_model'] = body['opts']['vlm_model']
+                exp = None
+                if body.get('experiment') is not None:          # a recorded trial: never waits for the operator
+                    n = (body['experiment'] or {}).get('total')
+                    exp = dict(total=min(50, max(1, int(n))) if n else None)
+                    opts['step_mode'] = False
+                AGENT.run(task, objects, opts, exp)
+            elif path == '/api/exp':            # correct or delete one recorded trial
+                with _exp_lock:
+                    r = next((x for x in EXPS if x['id'] == body.get('id')), None)
+                    if r is None:
+                        return self._json({'error': '沒有這筆紀錄'}, 404)
+                    if body.get('delete'):
+                        EXPS.remove(r)
+                    else:
+                        total = min(50, max(1, int(body.get('total', r['total']))))
+                        r.update(total=total, done=min(total, max(0, int(body.get('done', r['done'])))),
+                                 note=str(body.get('note', r.get('note', '')))[:200])
+                    exp_write()
+            elif path == '/api/manual':
+                opts = {k: (bool(v) if k == 'release_over_box' else float(v)) for k, v in (body.get('opts') or {}).items()
+                        if k in {*CFG['timing'], 'release_over_box'}}
+                AGENT.manual(body.get('name'), opts, body.get('sentence'), body.get('place'))
+            elif path == '/api/objects':
+                if AGENT.busy:
+                    return self._json({'error': '任務或測試進行中，結束後再改'}, 409)
+                CFG['objects'] = [dict(name=o['name'], label=o['label']) for o in DEFAULT_OBJECTS] if body.get('reset') else clean_objects(body.get('objects'))
+                OBJ_FILE.write_text(json.dumps(CFG['objects'], indent=2, ensure_ascii=False))
+                log('[objects] ' + ', '.join(o['name'] for o in CFG['objects']))
+            elif path == '/api/yolo':          # may be switched while a task runs
+                AGENT.opts['step_mode'] = not body.get('on') and not (AGENT.exp is not None and AGENT.busy)
+            elif path == '/api/approve':
+                AGENT.approve.set()
+            elif path == '/api/end_attempt':
+                AGENT.end_attempt.set()
+            elif path == '/api/stop':
+                AGENT.stop()
+            elif path == '/api/disconnect':
+                AGENT.stop()
+                if ARMP.active:
+                    with ARMP.lock:
+                        ARMP.state = 'stopping'
+                    ARMP.send('/stop')
+                AGENT.set('idle', '已結束連線')
+            elif path == '/api/interrupt':
+                AGENT.stop_flag.set()
+                ARMP.interrupt()
+            elif path == '/api/server':
+                m = find_model(body.get('yaml'))
+                if m is None:
+                    return self._json({'error': '沒有這個權重'}, 400)
+                if body.get('action') == 'start':
+                    if server_state(m) == 'off':
+                        start_server(m)
+                elif ARMP.active and ARMP.model and ARMP.model['yaml'] == m['yaml']:
+                    return self._json({'error': '手臂正在使用這個 server，請先結束連線'}, 409)
+                elif (pid := server_pid(m)):
+                    os.kill(pid, signal.SIGTERM)
+            else:
+                return self._json({'error': 'not found'}, 404)
+            self._json({'ok': True})
+        except (RuntimeError, OSError, ValueError) as e:
+            self._json({'error': str(e)}, 409)
+
+    def _stream(self, cam):
+        path = PREVIEW / f'{cam}.jpg'
+        self.send_response(200)
+        self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        last = None
+        try:
+            while True:
+                try:
+                    st = path.stat()
+                    key = (st.st_mtime_ns, st.st_size)
+                except FileNotFoundError:
+                    key = None
+                if key and key != last:
+                    last = key
+                    data = path.read_bytes()
+                    self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n%s\r\n' % (len(data), data))
+                    self.wfile.flush()
+                time.sleep(0.07)
+        except (BrokenPipeError, ConnectionResetError, FileNotFoundError):
+            pass
+        self.close_connection = True
+
+
+def main():
+    port = int(os.environ.get('UI_PORT', CFG.get('port', 8770)))
+    addrs = ['127.0.0.1']
+    ts = out(['tailscale', 'ip', '-4']).split()
+    if ts:
+        addrs.append(ts[0])
+    names = out(['tailscale', 'status', '--self', '--json'])
+    try:
+        dns = json.loads(names)['Self']['DNSName'].rstrip('.')
+        HOSTS.update({f'{dns}:{port}', f"{dns.split('.')[0]}:{port}"})
+    except Exception:                                                    # noqa: BLE001
+        pass
+    HOSTS.update({f'{a}:{port}' for a in addrs} | {f'localhost:{port}'})
+    servers = []
+    for a in addrs:
+        try:
+            s = ThreadingHTTPServer((a, port), Handler)
+        except OSError as e:
+            print(f'could not listen on {a}:{port}: {e}', flush=True)
+            continue
+        s.daemon_threads = True
+        servers.append(s)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        print(f'SO-101 robotic agent: http://{a}:{port}/', flush=True)
+    if not servers:
+        sys.exit(1)
+    done = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: done.set())
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    done.wait()
+    AGENT.stop_flag.set()
+    if ARMP.active:                    # end the session like /stop: lerobot returns the arm to its start pose
+        try:
+            ARMP.send('/stop')
+            ARMP.proc.wait(timeout=40)
+        except Exception:                                                # noqa: BLE001
+            ARMP.interrupt()
+
+
+if __name__ == '__main__':
+    main()
