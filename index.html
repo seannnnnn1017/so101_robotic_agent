@@ -44,10 +44,21 @@
   .btn.sm { padding: 5px 11px; font-size: 13px; }
 
   /* ---------- layout */
-  main { height: calc(100% - 56px); display: grid; grid-template-columns: minmax(460px, 1fr) minmax(400px, 1fr); gap: 16px; padding: 16px 20px; max-width: 1560px; margin: 0 auto; }
-  .side { display: flex; flex-direction: column; gap: 14px; overflow: auto; min-height: 0; padding-bottom: 4px; }
+  main { height: calc(100% - 56px); display: grid; grid-template-columns: var(--left, 46%) 16px minmax(0, 1fr); gap: 0; padding: 16px 20px; }
+  .split { cursor: col-resize; position: relative; touch-action: none; }
+  .split::after { content: ""; position: absolute; left: 6px; top: calc(50% - 28px); width: 4px; height: 56px; border-radius: 2px; background: var(--line); transition: background .12s, height .12s, top .12s; }
+  .split:hover::after, .split.drag::after { background: var(--accent); height: 96px; top: calc(50% - 48px); }
+  body.resizing { cursor: col-resize; user-select: none; } body.resizing img { pointer-events: none; }
+  /* scroll bars: thin, in the page's colours, no arrows */
+  * { scrollbar-width: thin; scrollbar-color: var(--thumb) transparent; }
+  :root { --thumb: #c5ccc8; } @media (prefers-color-scheme: dark) { :root { --thumb: #36413e; } }
+  @supports not (scrollbar-width: thin) {
+    ::-webkit-scrollbar { width: 8px; height: 8px; } ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--thumb); border-radius: 4px; } ::-webkit-scrollbar-button { display: none; }
+  }
+  .side { display: flex; flex-direction: column; gap: 14px; overflow: auto; min-height: 0; min-width: 0; padding-bottom: 4px; scrollbar-gutter: stable; padding-right: 4px; }
   .work { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
-  @media (max-width: 980px) { html, body { height: auto; } main { height: auto; grid-template-columns: 1fr; } .work { min-height: 80vh; } }
+  @media (max-width: 980px) { html, body { height: auto; } main { height: auto; grid-template-columns: 1fr; gap: 16px; } .split { display: none; } .work { min-height: 80vh; } }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); }
   .card h2 { font-size: 12px; margin: 0 0 10px; color: var(--sub); font-weight: 600; letter-spacing: .04em; display: flex; justify-content: space-between; align-items: center; }
   .cams { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -201,6 +212,7 @@
       <details class="fold"><summary>系統紀錄</summary><div id="log"></div></details>
     </div>
   </div>
+  <div class="split" id="split" title="拖曳調整左右寬度（雙擊還原）"></div>
 
   <div class="work">
     <div class="tabs">
@@ -393,6 +405,18 @@ async function saveObjects(body) {
   cfg = await (await fetch('/api/config')).json(); showObjects();
   $('objMsg').textContent = '已儲存 ' + new Date().toLocaleTimeString(); $('objMsg').style.color = 'var(--ok)';
 }
+
+// ---- the divider between the two columns
+(() => {
+  const sp = $('split'), main = document.querySelector('main');
+  const set = px => { const w = main.clientWidth; px = Math.max(300, Math.min(px, w - 420)); main.style.setProperty('--left', px + 'px'); return px; };
+  if (localStorage.leftW) set(parseFloat(localStorage.leftW));
+  sp.onpointerdown = e => { sp.setPointerCapture(e.pointerId); sp.classList.add('drag'); document.body.classList.add('resizing'); };
+  sp.onpointermove = e => { if (sp.classList.contains('drag')) localStorage.leftW = set(e.clientX - main.getBoundingClientRect().left - parseFloat(getComputedStyle(main).paddingLeft) - 8); };
+  sp.onpointerup = sp.onpointercancel = () => { sp.classList.remove('drag'); document.body.classList.remove('resizing'); window.dispatchEvent(new Event('resize')); };
+  sp.ondblclick = () => { delete localStorage.leftW; main.style.removeProperty('--left'); };
+  window.addEventListener('resize', () => { if (localStorage.leftW) set(parseFloat(localStorage.leftW)); });
+})();
 
 async function init() {
   cfg = await (await fetch('/api/config')).json();
