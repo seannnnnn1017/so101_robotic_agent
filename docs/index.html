@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SO-101 Robotic Agent：Harness 架構</title>
+<style>
+  :root { --ink: #1c1f1e; --sub: #5b6562; --line: #d9dedb; --bg: #fbfbf9; --paper: #ffffff;
+          --h: #0f766e; --hbg: #e4f3f0; --q: #6246b8; --qbg: #eeeafa; --p: #b45309; --pbg: #fcefdc; --r: #4b5563; --rbg: #eff1f2;
+          --red: #c8402f; --redbg: #fbe4e0; --blue: #2f6fd0; --bluebg: #e1ecfb; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.75 "Noto Serif TC", "Source Han Serif TC", "Songti TC", "PMingLiU", Georgia, serif; }
+  article { max-width: 1000px; margin: 0 auto; padding: 56px 28px 80px; }
+  h1 { font-size: 30px; line-height: 1.3; margin: 0 0 6px; letter-spacing: .01em; }
+  .by { color: var(--sub); font-size: 14.5px; margin-bottom: 26px; }
+  .abs { border-top: 2px solid var(--ink); border-bottom: 1px solid var(--line); padding: 16px 0 18px; margin-bottom: 14px; }
+  .abs b { font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif; font-size: 13px; letter-spacing: .12em; }
+  h2 { font-size: 20px; margin: 46px 0 10px; }
+  h2 span { color: var(--sub); margin-right: 10px; font-weight: 400; }
+  p { margin: 0 0 14px; text-align: justify; }
+  code { font: 13.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: #f0f2f0; padding: 1px 5px; border-radius: 4px; }
+  figure { margin: 26px 0 30px; }
+  .fig { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 14px 10px; overflow-x: auto; }
+  .fig svg { display: block; width: 100%; min-width: 760px; height: auto; font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "Helvetica Neue", Arial, sans-serif; }
+  figcaption { font-size: 14.5px; line-height: 1.7; color: #2c3331; margin-top: 10px; text-align: justify; }
+  figcaption b { font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif; margin-right: 6px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font: 12.5px "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif; color: var(--sub); margin: 0 4px 8px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 1.5px solid; }
+  table { width: 100%; border-collapse: collapse; font: 14px/1.6 "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif; background: var(--paper); }
+  .tw { overflow-x: auto; }
+  thead th { text-align: left; border-top: 2px solid var(--ink); border-bottom: 1px solid var(--ink); padding: 8px 10px; font-weight: 600; white-space: nowrap; }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tbody tr:last-child td { border-bottom: 2px solid var(--ink); }
+  .cap-top { font-size: 14.5px; line-height: 1.7; color: #2c3331; margin-bottom: 8px; text-align: justify; }
+  .cap-top b { font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif; margin-right: 6px; }
+  ul { margin: 0 0 14px; padding-left: 22px; } li { margin-bottom: 6px; }
+  footer { margin-top: 50px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--sub); font-size: 13.5px; }
+  svg text { fill: #1c1f1e; }
+  .t { font-size: 14px; font-weight: 600; } .s { font-size: 11.5px; fill: #4a5350 !important; } .l { font-size: 11.5px; fill: #2c3331 !important; }
+</style>
+</head>
+<body>
+<article>
+  <h1>以 VLM Harness 驅動 pi0.5 的桌面整理系統：架構說明</h1>
+  <div class="by">SO-101 Robotic Agent · 真實手臂版（Jetson AGX Thor）</div>
+
+  <div class="abs">
+    <b>摘要</b>
+    <p style="margin:6px 0 0">pi0.5 這類 VLA policy 一次只擅長執行一句短指令，例如「把手術刀放進紅盒」；它不知道整張桌子收完了沒，也不會決定下一個該收什麼。本系統在 policy 外面加一層 harness：由視覺語言模型 Qwen 看側面相機判斷桌上還剩哪些物件，harness 把任務拆成一句一句的指令交給 pi0.5，並在每句之間讓手臂回到起始姿勢再看一次桌面，直到桌面清空。本頁用三張圖和三張表說明各模組的分工、控制迴圈、桌面判斷的規則，以及如何判定一次夾取已經結束。</p>
+  </div>
+
+  <h2><span>1</span>系統架構</h2>
+  <p>系統由四個部分組成，全部跑在同一台 Jetson AGX Thor 上。Harness 是唯一的協調者：它不直接控制馬達，也不自己看影像，只負責在正確的時間問 Qwen、對 pi0.5 下指令，以及判斷一次嘗試何時結束。</p>
+
+  <figure>
+    <div class="legend">
+      <span><i style="background:var(--hbg);border-color:var(--h)"></i>Harness</span>
+      <span><i style="background:var(--qbg);border-color:var(--q)"></i>規劃模型 Qwen</span>
+      <span><i style="background:var(--pbg);border-color:var(--p)"></i>pi0.5 policy</span>
+      <span><i style="background:var(--rbg);border-color:var(--r)"></i>硬體與操作者</span>
+    </div>
+    <div class="fig">
+      <svg viewBox="0 0 960 430" role="img" aria-label="系統架構圖">
+        <defs>
+          <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1c1f1e"/></marker>
+        </defs>
+        <!-- operator -->
+        <rect x="20" y="150" width="160" height="100" rx="8" fill="#eff1f2" stroke="#4b5563" stroke-width="1.5"/>
+        <text x="100" y="185" text-anchor="middle" class="t">操作者</text>
+        <text x="100" y="207" text-anchor="middle" class="s">Web UI（Tailscale）</text>
+        <text x="100" y="225" text-anchor="middle" class="s">輸入任務、看過程</text>
+        <!-- harness -->
+        <rect x="250" y="40" width="290" height="340" rx="10" fill="#e4f3f0" stroke="#0f766e" stroke-width="1.8"/>
+        <text x="395" y="68" text-anchor="middle" class="t">Harness</text>
+        <text x="395" y="86" text-anchor="middle" class="s">app.py ＋ GoalPlanner</text>
+        <rect x="270" y="100" width="250" height="62" rx="6" fill="#fff" stroke="#0f766e"/>
+        <text x="284" y="124" class="t">A　任務解析</text>
+        <text x="284" y="146" class="s">任務文字 → 每種物件要去的容器</text>
+        <rect x="270" y="176" width="250" height="80" rx="6" fill="#fff" stroke="#0f766e"/>
+        <text x="284" y="200" class="t">B　桌面判斷與選擇</text>
+        <text x="284" y="222" class="s">世界狀態：物件 → 在桌上／已收</text>
+        <text x="284" y="240" class="s">不在桌上即視為完成</text>
+        <rect x="270" y="270" width="250" height="94" rx="6" fill="#fff" stroke="#0f766e"/>
+        <text x="284" y="294" class="t">C　執行監看</text>
+        <text x="284" y="316" class="s">夾爪＋shoulder_pan → 是否已放開</text>
+        <text x="284" y="334" class="s">逾時、重夾計數、叫手臂回原位</text>
+        <text x="284" y="352" class="s">每種物件與整體的嘗試上限</text>
+        <!-- qwen -->
+        <rect x="650" y="40" width="290" height="104" rx="10" fill="#eeeafa" stroke="#6246b8" stroke-width="1.8"/>
+        <text x="795" y="70" text-anchor="middle" class="t">規劃模型 Qwen（VLM）</text>
+        <text x="795" y="92" text-anchor="middle" class="s">ollama，Thor 本機</text>
+        <text x="795" y="110" text-anchor="middle" class="s">qwen3.8:27b 或 qwen3.5:9b</text>
+        <text x="795" y="128" text-anchor="middle" class="s">每次判斷約 2–10 秒</text>
+        <!-- policy -->
+        <rect x="650" y="186" width="290" height="96" rx="10" fill="#fcefdc" stroke="#b45309" stroke-width="1.8"/>
+        <text x="795" y="214" text-anchor="middle" class="t">pi0.5 policy server</text>
+        <text x="795" y="236" text-anchor="middle" class="s">輸入：側面＋腕部影像、6 個關節、一句話</text>
+        <text x="795" y="254" text-anchor="middle" class="s">輸出：關節目標，10 Hz（lerobot）</text>
+        <!-- arm -->
+        <rect x="650" y="326" width="290" height="84" rx="10" fill="#eff1f2" stroke="#4b5563" stroke-width="1.5"/>
+        <text x="795" y="356" text-anchor="middle" class="t">SO-101 手臂與相機</text>
+        <text x="795" y="378" text-anchor="middle" class="s">側面 D435i · 腕部 C270</text>
+        <text x="795" y="396" text-anchor="middle" class="s">夾爪上無力覺，只有關節角度</text>
+        <!-- arrows -->
+        <line x1="180" y1="185" x2="248" y2="185" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="215" y="177" text-anchor="middle" class="l">任務文字</text>
+        <line x1="250" y1="218" x2="182" y2="218" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="215" y="236" text-anchor="middle" class="l">過程、結果</text>
+
+        <line x1="540" y1="78" x2="648" y2="78" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="594" y="70" text-anchor="middle" class="l">側面影像＋問題</text>
+        <line x1="650" y1="112" x2="542" y2="112" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="594" y="130" text-anchor="middle" class="l">位置、下一個</text>
+
+        <line x1="540" y1="218" x2="648" y2="218" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="594" y="210" text-anchor="middle" class="l">一句指令</text>
+        <line x1="650" y1="250" x2="542" y2="250" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="594" y="268" text-anchor="middle" class="l">執行狀態</text>
+
+        <line x1="740" y1="282" x2="740" y2="324" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="732" y="308" text-anchor="end" class="l">關節目標</text>
+        <line x1="850" y1="326" x2="850" y2="284" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="858" y="308" class="l">影像、關節</text>
+
+        <path d="M650,385 L595,385 L595,330 L542,330" fill="none" stroke="#1c1f1e" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#a)"/>
+        <text x="640" y="408" text-anchor="end" class="l">靜止時的側面影像；夾爪、shoulder_pan</text>
+      </svg>
+    </div>
+    <figcaption><b>圖 1　系統架構。</b>Harness（綠）位於中央，分成三個功能：A 把任務文字解析成「每種物件要去哪個容器」，B 維護桌面的世界狀態並決定下一個目標，C 在 pi0.5 執行時監看並判定結束。實線是每一輪都會發生的資料流；虛線是 harness 從手臂取得的觀測，其中側面影像只在手臂靜止於起始姿勢時取用，夾爪與 shoulder_pan 角度則在執行期間持續讀取。Qwen（紫）只看側面影像、只回答文字；pi0.5（橘）同時看側面與腕部影像，但只接收一句指令，不知道整體任務。兩個模型互不通訊，所有協調都經過 harness。</figcaption>
+  </figure>
+
+  <div class="cap-top"><b>表 1　各模組的輸入、輸出與更新頻率。</b>三個模組處理的時間尺度相差兩個數量級，這是把它們分開的主要理由。</div>
+  <div class="tw"><table>
+    <thead><tr><th>模組</th><th>看到什麼</th><th>輸出什麼</th><th>多久一次</th><th>不知道什麼</th></tr></thead>
+    <tbody>
+      <tr><td>規劃模型 Qwen</td><td>一張側面影像＋物件清單＋任務文字</td><td>每種物件的位置；下一個要處理的物件</td><td>每輪一次，2–10 秒</td><td>手臂怎麼動；容器裡面有什麼</td></tr>
+      <tr><td>Harness</td><td>Qwen 的回答；夾爪與 shoulder_pan 角度；policy 的執行狀態</td><td>一句指令；開始、重置；完成或停止</td><td>監看時每 0.05 秒</td><td>影像內容（完全依賴 Qwen）</td></tr>
+      <tr><td>pi0.5 policy</td><td>側面＋腕部影像、6 個關節角度、一句指令</td><td>6 個關節的目標角度</td><td>10 Hz</td><td>整體任務；桌上還剩什麼；何時算做完</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2><span>2</span>控制迴圈</h2>
+  <p>任務送出後，harness 先請 Qwen 讀一次任務文字，之後進入「看桌面 → 選一個 → 執行 → 回原位」的迴圈。每一輪只處理一個物件，而且每一輪都重新看桌面，所以上一輪失敗、物件被人移走或放回來，都會在下一輪被發現。</p>
+
+  <figure>
+    <div class="fig">
+      <svg viewBox="0 0 960 290" role="img" aria-label="控制迴圈">
+        <!-- done -->
+        <rect x="180" y="18" width="120" height="30" rx="15" fill="#1c1f1e"/>
+        <text x="240" y="38" text-anchor="middle" style="fill:#fff;font-size:13px;font-weight:600">完成</text>
+        <line x1="240" y1="105" x2="240" y2="51" stroke="#1c1f1e" stroke-width="1.4" marker-end="url(#a)"/>
+        <text x="250" y="82" class="l">桌上已沒有清單內的物件</text>
+        <!-- boxes -->
+        <g>
+          <rect x="20" y="105" width="130" height="96" rx="7" fill="#eeeafa" stroke="#6246b8" stroke-width="1.5"/>
+          <text x="85" y="130" text-anchor="middle" class="t">① 理解任務</text>
+          <text x="85" y="152" text-anchor="middle" class="s">Qwen，純文字</text>
+          <text x="85" y="169" text-anchor="middle" class="s">物件 → 容器</text>
+          <text x="85" y="186" text-anchor="middle" class="s">只做一次</text>
+
+          <rect x="175" y="105" width="130" height="96" rx="7" fill="#eeeafa" stroke="#6246b8" stroke-width="1.5"/>
+          <text x="240" y="130" text-anchor="middle" class="t">② 看桌面</text>
+          <text x="240" y="152" text-anchor="middle" class="s">Qwen＋側面影像</text>
+          <text x="240" y="169" text-anchor="middle" class="s">每種物件</text>
+          <text x="240" y="186" text-anchor="middle" class="s">還在不在桌上</text>
+
+          <rect x="330" y="105" width="130" height="96" rx="7" fill="#e4f3f0" stroke="#0f766e" stroke-width="1.5"/>
+          <text x="395" y="130" text-anchor="middle" class="t">③ 選下一個</text>
+          <text x="395" y="152" text-anchor="middle" class="s">Qwen 提名</text>
+          <text x="395" y="169" text-anchor="middle" class="s">harness 檢查</text>
+          <text x="395" y="186" text-anchor="middle" class="s">嘗試次數上限</text>
+
+          <rect x="485" y="105" width="130" height="96" rx="7" fill="#e4f3f0" stroke="#0f766e" stroke-width="1.5"/>
+          <text x="550" y="130" text-anchor="middle" class="t">④ 下指令</text>
+          <text x="550" y="152" text-anchor="middle" class="s">固定句型一句</text>
+          <text x="550" y="169" text-anchor="middle" class="s">/subtask ＋ /start</text>
+          <text x="550" y="186" text-anchor="middle" class="s">（可先等人確認）</text>
+
+          <rect x="640" y="105" width="130" height="96" rx="7" fill="#fcefdc" stroke="#b45309" stroke-width="1.5"/>
+          <text x="705" y="130" text-anchor="middle" class="t">⑤ 執行與監看</text>
+          <text x="705" y="152" text-anchor="middle" class="s">pi0.5 控制手臂</text>
+          <text x="705" y="169" text-anchor="middle" class="s">harness 看夾爪</text>
+          <text x="705" y="186" text-anchor="middle" class="s">上限 45 秒</text>
+
+          <rect x="795" y="105" width="130" height="96" rx="7" fill="#eff1f2" stroke="#4b5563" stroke-width="1.5"/>
+          <text x="860" y="130" text-anchor="middle" class="t">⑥ 回原位</text>
+          <text x="860" y="152" text-anchor="middle" class="s">/reset，1.5 秒</text>
+          <text x="860" y="169" text-anchor="middle" class="s">靜置 0.8 秒</text>
+          <text x="860" y="186" text-anchor="middle" class="s">手臂離開畫面</text>
+        </g>
+        <g stroke="#1c1f1e" stroke-width="1.4">
+          <line x1="150" y1="153" x2="173" y2="153" marker-end="url(#a)"/>
+          <line x1="305" y1="153" x2="328" y2="153" marker-end="url(#a)"/>
+          <line x1="460" y1="153" x2="483" y2="153" marker-end="url(#a)"/>
+          <line x1="615" y1="153" x2="638" y2="153" marker-end="url(#a)"/>
+          <line x1="770" y1="153" x2="793" y2="153" marker-end="url(#a)"/>
+          <path d="M860,201 L860,246 L240,246 L240,204" fill="none" marker-end="url(#a)"/>
+        </g>
+        <text x="550" y="266" text-anchor="middle" class="l">每一輪處理一個物件；回到 ② 重新看桌面</text>
+      </svg>
+    </div>
+    <figcaption><b>圖 2　控制迴圈。</b>方塊顏色表示該步驟由誰負責（同圖 1）。① 只在任務開始時執行一次：Qwen 讀任務文字，為清單中每種物件指定目的容器；任務若沒有提到容器（例如「clean up the table」），harness 改用場景的預設指示重新解析。② 到 ⑥ 反覆執行。④ 送出的句子固定為 <code>Pick up the ＜物件＞ and place it in the ＜容器＞</code>，與訓練資料的句型一致。⑥ 讓手臂回到起始姿勢，原因是 ② 的判斷需要一張沒有被手臂遮住的桌面影像。迴圈在 ② 判定桌上已無清單內物件時結束；其他停止條件見表 3。</figcaption>
+  </figure>
+
+  <h2><span>3</span>桌面判斷：只問「還在不在桌上」</h2>
+  <p>Harness 不檢查物件是否真的進了正確的容器，只檢查它是否還在桌上。側面相機看不到盒子內部，在模擬測試中 Qwen 對「盒子裡有什麼」的回答也不可靠，所以改成只問一個它答得準的問題。代價是放錯盒子或掉到桌外的物件也會被當成完成。</p>
+
+  <div class="cap-top"><b>表 2　Qwen 的回答如何轉成世界狀態。</b>每一輪 Qwen 對清單中每種物件回答一個位置，harness 依下表更新。</div>
+  <div class="tw"><table>
+    <thead><tr><th>Qwen 對某物件的回答</th><th>Harness 的解讀</th><th>後續</th></tr></thead>
+    <tbody>
+      <tr><td><code>table</code></td><td>還在桌上</td><td>列入待處理，可能成為下一個目標</td></tr>
+      <tr><td>其他位置（某個容器、不在畫面中等）</td><td>已收好</td><td>不再處理；全部物件都是這個狀態時任務完成</td></tr>
+      <tr><td><code>unknown</code> 或沒有回答</td><td>不算完成</td><td>下一輪再看</td></tr>
+    </tbody>
+  </table></div>
+  <p style="margin-top:14px">物件清單有兩種模式。<b>固定清單</b>（預設）只處理設定中列出的種類，判斷最穩也最快。<b>動態清單</b>每一輪多問一次「桌上還有什麼」，把清單外的物件加進來並依任務文字指定容器，用來處理訓練時沒出現過的物件；容器、桌面、手臂這類名稱會被濾掉，不會被當成物件。</p>
+
+  <h2><span>4</span>何時算「這一次夾完了」</h2>
+  <p>pi0.5 不會回報自己做完了，harness 必須從觀測推斷。最直接的訊號是「夾爪閉合後又張開」，但物件滑掉時 pi0.5 也會張開夾爪再夾一次，只看夾爪會把重夾誤判為結束。Harness 因此加上位置條件：夾爪必須在容器上方張開才算放下。</p>
+
+  <figure>
+    <div class="fig">
+      <svg viewBox="0 0 960 350" role="img" aria-label="結束判定規則">
+        <text x="20" y="26" class="t">(a)　夾爪張開時的 shoulder_pan 角度</text>
+        <!-- zones: x = 80 + (pan + 40) * 6.4 -->
+        <rect x="99.2" y="52" width="403.2" height="44" fill="#eff1f2" stroke="#4b5563"/>
+        <rect x="521.6" y="52" width="166.4" height="44" fill="#fbe4e0" stroke="#c8402f"/>
+        <rect x="688" y="52" width="166.4" height="44" fill="#e1ecfb" stroke="#2f6fd0"/>
+        <text x="300.8" y="72" text-anchor="middle" class="t">桌面上方</text>
+        <text x="300.8" y="89" text-anchor="middle" class="s">張開 = 重夾，嘗試繼續</text>
+        <text x="604.8" y="72" text-anchor="middle" class="t">紅盒上方</text>
+        <text x="604.8" y="89" text-anchor="middle" class="s">張開 = 放下</text>
+        <text x="771.2" y="72" text-anchor="middle" class="t">藍籃上方</text>
+        <text x="771.2" y="89" text-anchor="middle" class="s">張開 = 放下</text>
+        <!-- data ranges -->
+        <rect x="99.2" y="102" width="403.2" height="8" fill="#4b5563"/>
+        <rect x="560" y="102" width="76.8" height="8" fill="#c8402f"/>
+        <rect x="707.2" y="102" width="108.8" height="8" fill="#2f6fd0"/>
+        <!-- axis -->
+        <line x1="70" y1="124" x2="890" y2="124" stroke="#1c1f1e" stroke-width="1.2"/>
+        <g stroke="#1c1f1e" stroke-width="1.2">
+          <line x1="80" y1="124" x2="80" y2="130"/><line x1="208" y1="124" x2="208" y2="130"/><line x1="336" y1="124" x2="336" y2="130"/>
+          <line x1="464" y1="124" x2="464" y2="130"/><line x1="592" y1="124" x2="592" y2="130"/><line x1="720" y1="124" x2="720" y2="130"/><line x1="848" y1="124" x2="848" y2="130"/>
+        </g>
+        <g class="s" text-anchor="middle">
+          <text x="80" y="145">−40°</text><text x="208" y="145">−20°</text><text x="336" y="145">0°</text><text x="464" y="145">20°</text>
+          <text x="592" y="145">40°</text><text x="720" y="145">60°</text><text x="848" y="145">80°</text>
+        </g>
+        <text x="900" y="128" class="s">pan</text>
+        <rect x="99" y="160" width="22" height="8" fill="#4b5563"/><text x="128" y="169" class="l">粗線：500 集真實資料中實際出現的範圍（夾取 −37° 到 26°；最後放開：紅盒 35° 到 47°、藍籃 58° 到 75°）</text>
+        <rect x="99" y="178" width="22" height="10" fill="#fbe4e0" stroke="#c8402f"/><text x="128" y="188" class="l">色塊：harness 使用的判定區間（紅盒 29° 到 55°、藍籃 55° 到 81°），比資料範圍各寬約 6°</text>
+
+        <text x="20" y="226" class="t">(b)　一次嘗試中的狀態轉移</text>
+        <rect x="40" y="246" width="150" height="46" rx="7" fill="#fff" stroke="#1c1f1e" stroke-width="1.3"/>
+        <text x="115" y="274" text-anchor="middle" class="t">等待夾爪閉合</text>
+        <rect x="240" y="246" width="130" height="46" rx="7" fill="#fff" stroke="#1c1f1e" stroke-width="1.3"/>
+        <text x="305" y="274" text-anchor="middle" class="t">已夾住</text>
+        <rect x="420" y="246" width="190" height="46" rx="7" fill="#fff" stroke="#1c1f1e" stroke-width="1.3"/>
+        <text x="515" y="266" text-anchor="middle" class="t">夾爪張開</text>
+        <text x="515" y="283" text-anchor="middle" class="s">讀取當下的 shoulder_pan</text>
+        <rect x="700" y="246" width="220" height="46" rx="7" fill="#1c1f1e"/>
+        <text x="810" y="266" text-anchor="middle" style="fill:#fff;font-size:14px;font-weight:600">嘗試結束，回原位</text>
+        <text x="810" y="283" text-anchor="middle" style="fill:#d7dcda;font-size:11.5px">持續張開 3 秒後</text>
+        <g stroke="#1c1f1e" stroke-width="1.4" fill="none">
+          <line x1="190" y1="269" x2="238" y2="269" marker-end="url(#a)"/>
+          <line x1="370" y1="269" x2="418" y2="269" marker-end="url(#a)"/>
+          <line x1="610" y1="269" x2="698" y2="269" marker-end="url(#a)"/>
+          <path d="M515,292 L515,326 L115,326 L115,295" marker-end="url(#a)"/>
+        </g>
+        <text x="654" y="261" text-anchor="middle" class="l">容器上方</text>
+        <text x="315" y="343" text-anchor="middle" class="l">桌面上方：重夾次數 ＋1，回到等待</text>
+      </svg>
+    </div>
+    <figcaption><b>圖 3　結束判定規則。</b>(a) 手臂底座的旋轉角度 shoulder_pan 可以把「在哪裡張開夾爪」分成三區。粗線是 500 集真實示範資料中實際量到的範圍：夾取都發生在 −37° 到 26°，最後一次放開則集中在紅盒（35° 到 47°）與藍籃（58° 到 75°）上方，兩群之間沒有重疊；資料中 85 次中途重夾的張開全部落在桌面區。(b) Harness 依此建立的狀態機。夾爪在桌面上方張開只會增加重夾計數，嘗試繼續；在容器上方張開並持續 3 秒才結束。若 45 秒內沒有在容器上方放開，嘗試以逾時結束。判定區間依訓練資料中容器的位置而定，容器移動後需要重新設定。</figcaption>
+  </figure>
+
+  <h2><span>5</span>停止條件與紀錄</h2>
+  <div class="cap-top"><b>表 3　一次嘗試與整個任務的結束方式。</b>上半是單次嘗試（圖 2 的 ⑤），下半是整個任務。</div>
+  <div class="tw"><table>
+    <thead><tr><th>層級</th><th>條件</th><th>結果</th></tr></thead>
+    <tbody>
+      <tr><td rowspan="4">單次嘗試</td><td>夾爪在容器上方張開並持續 3 秒</td><td>視為放下，回原位後重新看桌面</td></tr>
+      <tr><td>超過 45 秒</td><td>逾時，回原位；物件若還在桌上，下一輪會再試</td></tr>
+      <tr><td>policy 自行停止</td><td>同上</td></tr>
+      <tr><td>操作者按「結束這次嘗試」或「停止」</td><td>立即回原位</td></tr>
+      <tr><td rowspan="4">整個任務</td><td>Qwen 判定桌上沒有清單內的物件</td><td>完成</td></tr>
+      <tr><td>同一種物件嘗試滿 6 次仍在桌上</td><td>放棄該種類，繼續處理其他物件</td></tr>
+      <tr><td>總嘗試次數達 20 次</td><td>停止，回報仍在桌上的物件</td></tr>
+      <tr><td>連續三輪沒有可執行的動作</td><td>停止</td></tr>
+    </tbody>
+  </table></div>
+  <p style="margin-top:14px">每一輪的側面影像、Qwen 的原始回答、送出的句子與結束原因都會存檔。實驗分頁另外為每次試驗記錄完成物品數、總時間與指令次數，並依 pi0.5 權重分開統計，用來比較不同權重在同一個 harness 下的完成率。</p>
+
+  <h2><span>6</span>限制</h2>
+  <ul>
+    <li><b>看不到容器內部。</b>放錯容器、掉到桌外的物件都會被算成完成；實驗紀錄中的完成數需要人工核對。</li>
+    <li><b>完全依賴 Qwen 的視覺判斷。</b>Qwen 漏看一個物件，任務會提前結束；較小的 9b 模型較快但較容易漏看。</li>
+    <li><b>結束判定依賴容器位置。</b>shoulder_pan 的判定區間來自訓練資料中的擺放位置。</li>
+    <li><b>空手放開無法分辨。</b>物件在半路掉落、手臂仍空手轉到容器上方張開時，這次嘗試會照常結束，要等下一輪看桌面才會發現。</li>
+    <li><b>指令句型固定。</b>pi0.5 只學過五種物件與各自的容器；其他組合會照同樣句型送出，但不保證能執行。</li>
+  </ul>
+
+  <footer>圖表中的數值為目前的預設設定（<code>config.json</code>），可在網頁的設定中調整。</footer>
+</article>
+</body>
+</html>
