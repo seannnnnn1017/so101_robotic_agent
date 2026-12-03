@@ -152,6 +152,9 @@
   input.cell { padding: 4px 7px; border-radius: 7px; border: 1px solid var(--line); background: var(--raise); outline: none; font-size: 13px; }
   input.cell.n { width: 50px; text-align: center; } input.cell.note { width: 100%; min-width: 90px; }
   .tagr { font-size: 12px; padding: 1px 8px; border-radius: 999px; white-space: nowrap; } .tagr.ok { background: var(--okbg); color: var(--ok); } .tagr.warn { background: var(--warnbg); color: var(--warn); } .tagr.bad { background: var(--badbg); color: var(--bad); }
+  .roi { position: relative; display: block; width: 100%; max-width: 560px; border-radius: 10px; overflow: hidden; background: #0a0d0c; line-height: 0; }
+  .roi img { width: 100%; display: block; } .roi canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  .pose6 { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; } .pose6 label.f { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   dialog { border: none; border-radius: 12px; padding: 0; max-width: 92vw; background: #000; } dialog img { display: block; max-width: 92vw; max-height: 88vh; } dialog::backdrop { background: rgba(0,0,0,.72); }
 </style>
 </head>
@@ -268,6 +271,22 @@
       <label class="tg big"><input type="checkbox" id="rob" checked><span class="sl"></span>
         <span><b>在容器上方放開才算結束</b><span class="d">開：夾爪在桌面上方張開（東西滑掉、重夾）不算結束，讓 pi0.5 繼續；只有手臂轉到紅盒／藍籃上方放開才回原位。關：夾爪一張開就結束。</span></span></label>
     </div>
+    <h4>Qwen 看的範圍（側面相機）</h4>
+    <div class="grid2" style="grid-template-columns:minmax(0,560px) 1fr;align-items:start">
+      <div class="roi"><img id="roiImg" alt=""><canvas id="roiCv"></canvas></div>
+      <div>
+        <div class="hint" style="font-size:12.5px;line-height:1.6">在畫面上依序點出要給 Qwen 看的範圍（至少 3 點，例如沿著桌布邊緣點一圈，把籃子和盒子的內部留在外面）。範圍外會被塗成灰色，Qwen 看不到，對話裡的縮圖就是它實際看到的畫面。沒有框 = 看整張。</div>
+        <div class="row"><button class="btn sm" id="bRoiUndo">復原一點</button><button class="btn sm" id="bRoiClear">清除（看整張）</button><button class="btn quiet sm" id="bRoiShot">重新抓圖</button></div>
+        <div class="row"><button class="btn pri sm" id="bRoiSave">儲存範圍</button><span class="hint" id="roiMsg"></span></div>
+      </div>
+    </div>
+    <h4>拍照姿勢（判斷桌面時把夾爪移開）</h4>
+    <label class="tg big"><input type="checkbox" id="photoOn"><span class="sl"></span>
+      <span><b>拍照前把手臂移到拍照姿勢</b><span class="d">開：每次看桌面前，手臂先從起始姿勢移到下面的姿勢再拍照，拍完立刻回起始姿勢（Qwen 思考時同步進行），pi0.5 仍然從起始姿勢開始。只填要改的關節，留空的維持起始姿勢的角度。</span></span></label>
+    <div class="pose6" id="poseRow" style="margin-top:10px"></div>
+    <div class="row"><button class="btn sm" id="bPoseTry" disabled>測試：移到拍照姿勢</button><button class="btn sm" id="bPoseBack" disabled>回起始姿勢</button>
+      <button class="btn pri sm" id="bPoseSave">儲存拍照姿勢</button><span class="hint" id="poseMsg"></span></div>
+    <div class="hint" style="margin-top:6px">預設的角度是估計值，沒有在真手臂上試過。請先連線、按「測試」看左邊的即時畫面，確認夾爪離開畫面且不會撞到東西，再打開開關。測試時手臂會真的移動。</div>
     <h4>固定的物件種類（<span id="fixedN"></span> 種；單獨測試的按鈕也是這一份）</h4>
     <table class="ed"><thead><tr><th style="width:40%">中文名（顯示用）</th><th>英文名（Qwen 認這個名字，句子裡也用它）</th><th style="width:34px"></th></tr></thead>
       <tbody id="objRows"></tbody></table>
@@ -289,7 +308,41 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let expV = null, expWeights = '';
+let expV = null, expWeights = '', roi = [];
+const JN = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
+function drawRoi() {
+  const cv = $('roiCv'), im = $('roiImg');
+  if (!im.naturalWidth) return;
+  const w = cv.width = im.clientWidth, h = cv.height = im.clientHeight, g = cv.getContext('2d');
+  g.clearRect(0, 0, w, h);
+  const P = roi.map(([x, y]) => [x * w, y * h]);
+  if (P.length >= 3) {
+    g.beginPath(); g.rect(0, 0, w, h); g.moveTo(...P[0]); P.slice(1).forEach(p => g.lineTo(...p)); g.closePath();
+    g.fillStyle = 'rgba(0,0,0,.62)'; g.fill('evenodd');
+  }
+  if (P.length) {
+    g.beginPath(); g.moveTo(...P[0]); P.slice(1).forEach(p => g.lineTo(...p)); if (P.length >= 3) g.closePath();
+    g.strokeStyle = '#2dd4bf'; g.lineWidth = 2; g.stroke();
+    P.forEach((p, i) => { g.beginPath(); g.arc(p[0], p[1], 4.5, 0, 7); g.fillStyle = i ? '#2dd4bf' : '#fff'; g.fill(); g.strokeStyle = '#06201c'; g.lineWidth = 1; g.stroke(); });
+  }
+}
+const roiDirty = () => { $('roiMsg').textContent = '尚未儲存'; $('roiMsg').style.color = 'var(--warn)'; drawRoi(); };
+async function saveView(body, msg) {
+  const r = await fetch('/api/view', {method:'POST', headers:{'Content-Type':'application/json','X-Panel':'1'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $(msg).textContent = j.error || '儲存失敗'; $(msg).style.color = 'var(--bad)'; return; }
+  cfg = await (await fetch('/api/config')).json(); showView(body.roi ? 'roi' : 'photo');
+  $(msg).textContent = '已儲存 ' + new Date().toLocaleTimeString(); $(msg).style.color = 'var(--ok)';
+}
+const poseJoints = () => Object.fromEntries(JN.map(k => [k, $('pj_' + k).value.trim()]).filter(([, v]) => v !== ''));
+function showView(only) {
+  if (only !== 'photo') { roi = (cfg.view.roi || []).map(p => [...p]); drawRoi(); }
+  if (only === 'roi') return;
+  const ph = cfg.view.photo;
+  $('photoOn').checked = ph.enabled;
+  $('poseRow').innerHTML = JN.map(k => `<div><label class="f" title="${k}">${k.replace('shoulder_', 'sh_').replace('wrist_', 'wr_')}</label>
+    <input type="number" step="1" id="pj_${k}" value="${ph.joints[k] ?? ''}" placeholder="${cfg.start_pose[k] === undefined ? '' : cfg.start_pose[k].toFixed(0)}"></div>`).join('');
+}
 let cfg = null, since = 0, chatKey = '', mlogKey = null, streaming = false, servers = [], LABEL = {}, shown = 0;
 const OPTS = ['attempt_timeout_s', 'post_release_s', 'grip_delta', 'max_attempts_per_object', 'home_s'];
 const PHASE = {idle:['未連線',''], connecting:['連線中','warn'], ready:['待命','ok'], judging:['看桌面','run'], confirm:['等你確認','warn'],
@@ -346,7 +399,7 @@ async function init() {
   $('task').value = cfg.task;
   $('model').innerHTML = cfg.models.map(m => `<option value="${esc(m.yaml)}">${esc(m.model)}</option>`).join('');
   if (cfg.default_yaml) $('model').value = cfg.default_yaml;
-  showObjects();
+  showObjects(); showView();
   OPTS.forEach(k => $('o_' + k).value = localStorage['o_o_' + k] || cfg.timing[k]);
   $('fixed').checked = localStorage.fixed !== 'off'; fixedHint();
   $('vlmSel').innerHTML = (cfg.vlm.models || [cfg.vlm.model]).map(m => `<option>${esc(m)}</option>`).join('');
@@ -420,7 +473,17 @@ async function loadExp(current) {
         <td><input class="cell note e-note" value="${esc(t.note)}" placeholder="—"></td><td><button class="btn quiet sm e-del" title="刪除這筆">✕</button></td></tr>`; }).join('')}
       </tbody></table></div>`; }).join('') : '<div class="wsec hint">還沒有試驗紀錄。</div>';
 }
-$('bSet').onclick = () => $('settings').showModal();
+$('bSet').onclick = () => { $('settings').showModal(); $('roiImg').src = '/snapshot/third?' + Date.now(); };
+$('roiImg').onload = drawRoi; window.addEventListener('resize', drawRoi);
+$('roiCv').onclick = e => { const r = $('roiCv').getBoundingClientRect(); if (roi.length < 40) { roi.push([(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]); roiDirty(); } };
+$('bRoiUndo').onclick = () => { roi.pop(); roiDirty(); };
+$('bRoiClear').onclick = () => { roi = []; roiDirty(); };
+$('bRoiShot').onclick = () => $('roiImg').src = '/snapshot/third?' + Date.now();
+$('bRoiSave').onclick = () => (roi.length && roi.length < 3) ? ($('roiMsg').textContent = '至少要 3 個點', $('roiMsg').style.color = 'var(--bad)') : saveView({roi}, 'roiMsg');
+$('bPoseSave').onclick = () => saveView({photo: {enabled: $('photoOn').checked, joints: poseJoints()}}, 'poseMsg');
+$('photoOn').onchange = () => { $('poseMsg').textContent = '尚未儲存'; $('poseMsg').style.color = 'var(--warn)'; };
+$('bPoseTry').onclick = () => confirm('手臂會移到拍照姿勢。確認周圍沒有東西會被撞到？') && post('/api/pose', {to: 'photo', joints: poseJoints()});
+$('bPoseBack').onclick = () => post('/api/pose', {to: 'start'});
 $('objRows').addEventListener('input', () => { $('objMsg').textContent = '尚未儲存'; $('objMsg').style.color = 'var(--warn)'; });
 $('objRows').addEventListener('click', e => { if (e.target.classList.contains('e-del')) { e.target.closest('tr').remove(); $('objMsg').textContent = '尚未儲存'; $('objMsg').style.color = 'var(--warn)'; } });
 $('bObjAdd').onclick = () => { const l = readRows(); l.push({label: '', name: ''}); editRows(l); $('objRows').lastElementChild.querySelector('.e-label').focus(); };
@@ -551,6 +614,7 @@ async function refresh() {
     open.forEach(n => { const x = el.querySelector(`details[data-n="${n}"]`); if (x) x.open = true; });
     if (stick) el.scrollTop = el.scrollHeight;
   }
+  $('bPoseTry').disabled = $('bPoseBack').disabled = !(canAct && s.arm.state === 'ready');
   // experiment tab
   const expRun = taskBusy && a.exp;
   $('bExp').disabled = !canAct && !expRun; $('bExp').classList.toggle('danger', !!expRun); $('bExp').classList.toggle('pri', !expRun);

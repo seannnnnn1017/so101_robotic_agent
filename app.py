@@ -287,7 +287,7 @@ def telemetry():
         info = json.loads((PREVIEW / 'state.json').read_text())
     except (FileNotFoundError, ValueError):
         return None
-    info['age'] = round(time.time() - info.pop('t', 0), 2)
+    info['age'] = round(time.time() - info.get('t', 0), 2)
     return info
 
 
@@ -300,6 +300,64 @@ def other_arm_users():
         if int(pid) not in (mine, os.getpid()) and 'pgrep' not in rest:
             rows.append(f'{pid} {rest[:80]}')
     return rows
+
+
+# ------------------------------------------------------------------ what the planner model gets to see (settings)
+# roi: a polygon on the side camera picture (0..1 coordinates); the model only sees what is inside it, so it cannot
+#      report on things lying in a container. Empty = the whole picture.
+# photo: joints that differ from the start pose while the table is judged (jaws out of the picture). The arm goes
+#      there after every return move and back to the start pose before the policy starts (the policy was trained
+#      starting from the start pose).
+try:
+    START_POSE = json.loads((HERE / 'poses' / 'start.json').read_text())['joints']
+except (OSError, ValueError, KeyError):
+    START_POSE = {}
+VIEW_FILE = HERE / 'view.json'
+VIEW = dict(roi=[], photo=dict(enabled=False, joints=dict(CFG.get('photo_pose', {})), speed=90.0))
+
+
+def clean_view(body, base):
+    v = json.loads(json.dumps(base))
+    if 'roi' in body:
+        pts = [[min(1.0, max(0.0, float(x))), min(1.0, max(0.0, float(y)))] for x, y in (body['roi'] or [])]
+        if pts and not 3 <= len(pts) <= 40:
+            raise ValueError('範圍至少要 3 個點（最多 40 個）')
+        v['roi'] = [[round(x, 4), round(y, 4)] for x, y in pts]
+    if 'photo' in body:
+        ph = body['photo'] or {}
+        joints = {}
+        for k, x in (ph.get('joints') or {}).items():
+            if k in START_POSE and x not in ('', None):
+                lo, hi = (0.0, 100.0) if k == 'gripper' else (-150.0, 150.0)
+                x = float(x)
+                if not lo <= x <= hi:
+                    raise ValueError(f'{k} 要在 {lo:.0f} 到 {hi:.0f} 之間')
+                joints[k] = x
+        v['photo'] = dict(enabled=bool(ph.get('enabled')) and bool(joints), joints=joints,
+                          speed=min(180.0, max(20.0, float(ph.get('speed', 90.0)))))
+    return v
+
+
+try:
+    VIEW = clean_view(json.loads(VIEW_FILE.read_text()), VIEW)
+except (OSError, ValueError, TypeError):
+    pass
+
+
+def apply_roi(img, roi):
+    """The side picture as the planner model sees it: everything outside the polygon is grey, cut to the polygon's box."""
+    if not roi or len(roi) < 3:
+        return img
+    import numpy as np
+    from PIL import Image, ImageDraw
+    h, w = img.shape[:2]
+    pts = [(x * w, y * h) for x, y in roi]
+    mask = Image.new('L', (w, h), 0)
+    ImageDraw.Draw(mask).polygon(pts, fill=255)
+    out = np.where(np.asarray(mask)[..., None] > 0, img, 127).astype(np.uint8)
+    x0, x1 = max(0, int(min(p[0] for p in pts)) - 4), min(w, int(max(p[0] for p in pts)) + 5)
+    y0, y1 = max(0, int(min(p[1] for p in pts)) - 4), min(h, int(max(p[1] for p in pts)) + 5)
+    return out[y0:y1, x0:x1] if x1 - x0 > 16 and y1 - y0 > 16 else out
 
 
 # ------------------------------------------------------------------ experiment records (the 實驗 tab)
@@ -360,6 +418,10 @@ class Agent:
         self.result = None        # how the last agent run ended: {ok, error, message}
         self.manual_log = []
         self.understanding = None  # what the task text was taken to mean: {goal, defaulted, skipped}
+        self.at_photo = False     # the arm is (or is on its way) away from the start pose for a judgement picture
+        self._move_id = None
+        self._move_n = 0
+        self._move_back = True
         self.exp = None           # this run is a recorded trial: {total: things on the table at the start, or None}
 
     @property
@@ -462,6 +524,7 @@ class Agent:
             end = None
             with self.lock:
                 self.command, self.attempt_info, self.mode = sent, {}, 'manual'
+            self._to_start()
             self.set('executing', '[單獨測試 pi0.5] ' + sent)
             ARMP.send(f'/subtask {sent}', '/start')
             if not ARMP.wait_state(('running',), 20, self.stop_flag.is_set) and not self.stop_flag.is_set():
@@ -482,14 +545,78 @@ class Agent:
                 self.manual_log.append(dict(time=time.strftime('%H:%M:%S'), sentence=sent, result=end or self.message,
                                             model=ARMP.model['model'] if ARMP.model else ''))
 
-    def frames(self, max_age=0.8, timeout=10.0):
-        """The newest side and wrist pictures, taken with the arm idle (not older than max_age)."""
+    # ---- moves outside the policy (carried out by rollout_agent.py while the session is idle)
+    def _move(self, joints=None, wait=True):
+        """To the photo pose (joints = what differs from the start pose) or back to the start pose (None)."""
+        self._move_n += 1
+        self._move_id = f'{os.getpid()}-{self._move_n}'
+        self.at_photo = True if joints else self.at_photo          # cleared when the arm is known to be back
+        self._move_back = not joints
+        if not DRY:
+            tmp = PREVIEW / 'move.json.tmp'
+            tmp.write_text(json.dumps(dict(id=self._move_id, t=time.time(), joints=joints or {}, speed=VIEW['photo'].get('speed', 90.0))))
+            os.replace(tmp, PREVIEW / 'move.json')
+        return self._move_wait() if wait else None
+
+    def _move_wait(self, timeout=14.0):
+        """Wait for the move asked last; returns the time it ended. Raises when it did not complete."""
+        if self._move_id is None:
+            return 0.0
+        mid, t0 = self._move_id, time.time()
+        if DRY:
+            time.sleep(0.4)
+            res = dict(id=mid, ok=True, t=time.time())
+        else:
+            res = None
+            while time.time() - t0 < timeout:
+                try:
+                    res = json.loads((PREVIEW / 'move_done.json').read_text())
+                except (OSError, ValueError):
+                    res = None
+                if res and res.get('id') == mid:
+                    break
+                res = None
+                if not ARMP.active:
+                    break
+                time.sleep(0.05)
+        self._move_id = None
+        if not res or not res.get('ok'):
+            raise RuntimeError('手臂沒有完成移動' + (f"：{res['error']}" if res and res.get('error') else '（逾時）' if not res else '（被中斷）'))
+        if self._move_back:
+            self.at_photo = False
+        return float(res.get('t', time.time()))
+
+    def _to_start(self):
+        """Before anything that starts the policy: the arm must be at the start pose."""
+        if self._move_id is not None and self._move_back:
+            self._move_wait()
+        elif self.at_photo or self._move_id is not None:
+            self._move(None)
+
+    def pose_test(self, to, joints):
+        if self.busy:
+            raise RuntimeError('正在執行中')
+        if not ARMP.active or ARMP.state != 'ready':
+            raise RuntimeError('手臂還沒連線就緒')
+
+        def go():
+            try:
+                self.set('homing', '移到拍照姿勢（測試）' if to == 'photo' else '回起始姿勢')
+                self._move(joints if to == 'photo' else None)
+                self.set('ready', '手臂在拍照姿勢（測試）。開始任務或單獨測試前會自動回起始姿勢' if to == 'photo' else '手臂在起始姿勢')
+            except Exception as e:                                       # noqa: BLE001
+                self.set('error', str(e) or type(e).__name__)
+        self.thread = threading.Thread(target=go, daemon=True)
+        self.thread.start()
+
+    def frames(self, max_age=0.8, timeout=10.0, after=0.0):
+        """The newest side and wrist pictures, taken with the arm idle (not older than max_age, and taken after `after`)."""
         import numpy as np
         from PIL import Image
         t0 = time.time()
         while time.time() - t0 < timeout:
             tel = telemetry()
-            if tel and tel.get('mode') == 'idle' and tel['age'] < max_age:
+            if tel and tel.get('mode') == 'idle' and tel['age'] < max_age and tel.get('t', 1e18) > after:
                 try:
                     raw = {c: (PREVIEW / f'{c}.jpg').read_bytes() for c in ('third', 'wrist')}
                     return {c: np.asarray(Image.open(io.BytesIO(b)).convert('RGB')) for c, b in raw.items()}, raw
@@ -535,7 +662,9 @@ class Agent:
         p._inv_names = lambda v: [n for n in names0(v) if not ban & set(re.findall(r'[a-z]+', n.lower()))]
         p.view_names = ('side camera', 'wrist camera')
         self.t0 = time.time()
-        meta = dict(task=task, objects=list(objects), places=CFG['places'], vlm=vlm, model=ARMP.model, opts=o, started=time.strftime('%Y-%m-%dT%H:%M:%S'))
+        view = json.loads(json.dumps(VIEW))             # as set when the task started
+        photo = view['photo']['joints'] if view['photo']['enabled'] else None
+        meta = dict(task=task, objects=list(objects), places=CFG['places'], vlm=vlm, model=ARMP.model, opts=o, view=view, started=time.strftime('%Y-%m-%dT%H:%M:%S'))
         (self.run_dir / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False))
         result, n_attempts = 'stopped', 0
         try:
@@ -561,12 +690,26 @@ class Agent:
                 # ---- judge (arm at its start pose)
                 k = len(self.judges) + 1
                 self.set('judging', f'第 {k} 次判斷：看桌面')
-                img, raw = self.frames()
+                t_pose = 0.0
+                if photo:                     # jaws out of the picture; then straight back while the model thinks
+                    t_pose = self._move(photo) + 0.3
+                elif self.at_photo or self._move_id:
+                    t_pose = self._move(None) + 0.3
+                img, raw = self.frames(after=t_pose)
+                if photo:
+                    self._move(None, wait=False)
+                seen = apply_roi(img['third'], view['roi'])
+                if seen is not img['third']:              # the page shows what the model saw; the whole picture is kept beside it
+                    from PIL import Image
+                    buf = io.BytesIO()
+                    Image.fromarray(seen).save(buf, 'JPEG', quality=90)
+                    (self.run_dir / f'judge_{k:03d}_full.jpg').write_bytes(raw['third'])
+                    raw = dict(raw, third=buf.getvalue())
                 for c, b in raw.items():
                     (self.run_dir / f'judge_{k:03d}_{c}.jpg').write_bytes(b)
                 t = time.time()
                 before = set(p.objects)
-                ps = p.plan(img['third'], img['wrist'], k, time.time() - self.t0, self.command)
+                ps = p.plan(seen, img['wrist'], k, time.time() - self.t0, self.command)
                 j = dict(n=k, t=round(time.time() - self.t0, 1), raw=' '.join(ps.raw.split()), notes=ps.reasoning, action=ps.action,
                          where={x: p.confirmed.get(x, '?') for x in p.objects}, goal=dict(p.goal), seconds=round(time.time() - t, 1))
                 j['added'] = {x: p.goal.get(x) for x in p.objects if x not in before}
@@ -614,6 +757,7 @@ class Agent:
                 n_attempts += 1
                 self.attempts[obj] = self.attempts.get(obj, 0) + 1
                 self.end_attempt.clear()
+                self._to_start()
                 self.set('executing', sent)
                 ARMP.send(f'/subtask {sent}', '/start')
                 if not ARMP.wait_state(('running',), 20, self.stop_flag.is_set):
@@ -643,6 +787,8 @@ class Agent:
             if ARMP.active and ARMP.state in ('running', 'holding'):
                 ARMP.send('/reset')
                 ARMP.wait_state(('ready',), 60)
+            if ARMP.active:
+                self._to_start()
         except Exception:                                                # noqa: BLE001
             pass
         left = [x for x in (self.planner.objects if self.planner else []) if self.planner.confirmed.get(x) == 'table']
@@ -762,7 +908,7 @@ def status(since, yaml):
     m = next((x for x in models if x['yaml'] == yaml), None) or (models[0] if models else None)
     with AGENT.lock:
         a = dict(task=AGENT.task, understanding=AGENT.understanding, mode=AGENT.mode, result=AGENT.result, manual=AGENT.manual_log[-30:], phase=AGENT.phase, message=AGENT.message, command=AGENT.command, judges=AGENT.judges[-40:], attempt=AGENT.attempt_info,
-                 exp=AGENT.exp is not None, exp_v=_exp_v[0], opts=AGENT.opts, run=AGENT.run_dir.name if AGENT.run_dir else None, elapsed=round(time.time() - AGENT.t0, 0) if AGENT.busy and AGENT.t0 else None)
+                 exp=AGENT.exp is not None, exp_v=_exp_v[0], at_photo=AGENT.at_photo, opts=AGENT.opts, run=AGENT.run_dir.name if AGENT.run_dir else None, elapsed=round(time.time() - AGENT.t0, 0) if AGENT.busy and AGENT.t0 else None)
     if a['phase'] == 'ready' and not ARMP.active:
         a['phase'] = 'idle'
     with _log_lock:
@@ -813,9 +959,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, (HERE / 'index.html').read_bytes(), 'text/html; charset=utf-8')
         elif u.path == '/api/config':
             self._json(dict(task=CFG['task'], objects=CFG['objects'], places=CFG['places'], timing=CFG['timing'], vlm=CFG['vlm'],
-                            models=load_models(), trained=sorted(TRAINED), default_task=CFG['task'], default_yaml=CFG.get('default_yaml'), weights_dir=str(WEIGHTS_DIR)))
+                            models=load_models(), view=VIEW, start_pose=START_POSE, trained=sorted(TRAINED), default_task=CFG['task'], default_yaml=CFG.get('default_yaml'), weights_dir=str(WEIGHTS_DIR)))
         elif u.path == '/api/status':
             self._json(status(int(q.get('since', ['0'])[0]), q.get('yaml', [''])[0]))
+        elif u.path == '/snapshot/third':          # the side camera now (settings: drawing the region), else the sample picture
+            f = PREVIEW / 'third.jpg'
+            self._send(200, (f if f.is_file() else HERE / 'real_third.jpg').read_bytes(), 'image/jpeg')
         elif u.path == '/api/experiments':
             with _exp_lock:
                 self._json(dict(trials=list(EXPS)))
@@ -883,6 +1032,19 @@ class Handler(BaseHTTPRequestHandler):
                 CFG['objects'] = [dict(name=o['name'], label=o['label']) for o in DEFAULT_OBJECTS] if body.get('reset') else clean_objects(body.get('objects'))
                 OBJ_FILE.write_text(json.dumps(CFG['objects'], indent=2, ensure_ascii=False))
                 log('[objects] ' + ', '.join(o['name'] for o in CFG['objects']))
+            elif path == '/api/view':
+                if AGENT.busy:
+                    return self._json({'error': '任務或測試進行中，結束後再改'}, 409)
+                new = clean_view(body, VIEW)
+                VIEW.clear(); VIEW.update(new)
+                VIEW_FILE.write_text(json.dumps(VIEW, indent=1))
+                log(f"[view] roi {len(VIEW['roi'])} points, photo pose {'on' if VIEW['photo']['enabled'] else 'off'} {VIEW['photo']['joints']}")
+            elif path == '/api/pose':            # try the photo pose / go back (the operator presses it)
+                to = body.get('to')
+                joints = clean_view(dict(photo=dict(enabled=True, joints=body.get('joints') or {})), VIEW)['photo']['joints']
+                if to == 'photo' and not joints:
+                    return self._json({'error': '拍照姿勢還沒有填任何關節'}, 400)
+                AGENT.pose_test('photo' if to == 'photo' else 'start', joints)
             elif path == '/api/yolo':          # may be switched while a task runs
                 AGENT.opts['step_mode'] = not body.get('on') and not (AGENT.exp is not None and AGENT.busy)
             elif path == '/api/approve':
@@ -915,7 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._json({'error': 'not found'}, 404)
             self._json({'ok': True})
-        except (RuntimeError, OSError, ValueError) as e:
+        except (RuntimeError, OSError, ValueError, TypeError) as e:
             self._json({'error': str(e)}, 409)
 
     def _stream(self, cam):

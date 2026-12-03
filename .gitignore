@@ -8,3 +8,4 @@ objects.json
 experiments.json
 experiments_dry.json
 .secrets/
+view.json

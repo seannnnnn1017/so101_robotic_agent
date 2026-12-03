@@ -65,17 +65,75 @@ def preview_log(display_mode=None, observation=None, action=None, compress_image
     _store(observation, action, "run")
 
 
-def idle_reader():
-    """While no segment runs: read the robot ourselves so the pictures and joint values stay current."""
+def _busy(c):
+    return (_ctrl["resetting"] or c._running.is_set() or c._stopped.is_set() or c._stop_requested.is_set()
+            or c._start_requested.is_set())
+
+
+def _move(c, cmd):
+    """A joint-space move while the session is idle (app.py asks for it through <PREVIEW_DIR>/move.json): to the
+    start pose captured at connect time, with the joints named in cmd['joints'] replaced (the 'photo pose': jaws out
+    of the side camera's view while the table is judged; empty = the start pose itself). Same interpolation as
+    lerobot's return move, 50 Hz, eased; the robot's max_relative_target still caps every step. Gives up as soon as
+    a /start, /reset or /stop arrives."""
+    hw = c._ctx.hardware
+    robot, home = hw.robot_wrapper, hw.initial_position
+    if not home or robot.hardware_failure is not None:
+        raise RuntimeError("no start pose / robot I/O failure")
+    target = dict(home)
+    for k, v in (cmd.get("joints") or {}).items():
+        if f"{k}.pos" in target:
+            target[f"{k}.pos"] = float(v)
+    obs = robot.get_observation()
+    cur = {k: float(obs[k]) for k in target}
+    if not all(np.isfinite(v) for v in (*cur.values(), *target.values())):
+        raise RuntimeError("joint values are not finite")
+    dist = max(abs(target[k] - cur[k]) for k in target)
+    n = max(1, int(min(5.0, max(0.4, dist / min(180.0, max(20.0, float(cmd.get("speed", 90.0)))))) * 50))
+    with _lock:
+        _latest["mode"] = "move"
+    for i in range(1, n + 1):
+        if _busy(c):
+            return False
+        s = i / n
+        s = s * s * (3 - 2 * s)
+        robot.send_action({k: cur[k] + (target[k] - cur[k]) * s for k in target})
+        time.sleep(1 / 50)
+    return True
+
+
+def idle_reader(out_dir):
+    """While no segment runs: read the robot ourselves so the pictures and joint values stay current, and carry out
+    the moves app.py asks for."""
+    cmd_file, done_file = Path(out_dir) / "move.json", Path(out_dir) / "move_done.json"
+    last_read, last_id = 0.0, None
     while True:
-        time.sleep(1.0 / IDLE_HZ)
+        time.sleep(0.05)
         c = _ctrl["c"]
-        if c is None or _ctrl["resetting"]:
+        if c is None:
             continue
         try:
-            if c._running.is_set() or c._stopped.is_set() or c._stop_requested.is_set() or c._start_requested.is_set():
+            if _busy(c):
                 continue
-            _store(c._ctx.hardware.robot_wrapper.get_observation(), None, "idle")
+            try:
+                cmd = json.loads(cmd_file.read_text())
+            except (OSError, ValueError):
+                cmd = None
+            if cmd and cmd.get("id") != last_id:
+                last_id = cmd.get("id")
+                if time.time() - float(cmd.get("t", 0)) < 5.0:          # never an old request left in the folder
+                    try:
+                        res = dict(id=last_id, ok=bool(_move(c, cmd)), error="")
+                    except Exception as e:                           # noqa: BLE001
+                        res = dict(id=last_id, ok=False, error=str(e) or type(e).__name__)
+                    res["t"] = time.time()
+                    tmp = done_file.with_name(done_file.name + ".tmp")
+                    tmp.write_text(json.dumps(res))
+                    os.replace(tmp, done_file)
+                    continue
+            if time.time() - last_read >= 1.0 / IDLE_HZ:
+                last_read = time.time()
+                _store(c._ctx.hardware.robot_wrapper.get_observation(), None, "idle")
         except Exception:                                    # noqa: BLE001  (shutting down, camera hiccup): try again
             time.sleep(0.5)
 
@@ -143,8 +201,9 @@ def main():
 
     ctl.RolloutController.__init__ = init
     ctl.RolloutController._reset_robot = reset
-    threading.Thread(target=writer, args=(os.environ.get("PREVIEW_DIR", "/dev/shm/so101_agent"),), daemon=True).start()
-    threading.Thread(target=idle_reader, daemon=True).start()
+    out_dir = os.environ.get("PREVIEW_DIR", "/dev/shm/so101_agent")
+    threading.Thread(target=writer, args=(out_dir,), daemon=True).start()
+    threading.Thread(target=idle_reader, args=(out_dir,), daemon=True).start()
     sys.exit(lr.main())
 
 
