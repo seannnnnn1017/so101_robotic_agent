@@ -311,6 +311,8 @@
           <div><label class="f">每次嘗試上限（秒）</label><input type="number" id="o_attempt_timeout_s" step="5"></div>
           <div><label class="f">放開後再等（秒）</label><input type="number" id="o_post_release_s" step="0.5"></div>
           <div><label class="f">夾爪變化門檻（0–100）</label><input type="number" id="o_grip_delta" step="1"></div>
+          <div><label class="f">容器上方算放開的張開量（0–100）</label><input type="number" id="o_release_delta" step="1" min="2"></div>
+          <div><label class="f">容器上方最多停留（秒）</label><input type="number" id="o_box_dwell_s" step="1" min="2"></div>
           <div><label class="f">同一種最多嘗試（agent）</label><input type="number" id="o_max_attempts_per_object" step="1"></div>
           <div><label class="f">回原位時間（秒，0.8–5）</label><input type="number" id="o_home_s" step="0.1" min="0.8" max="5"></div>
         </div>
@@ -357,7 +359,7 @@ function showView(only) {
     <input type="number" step="1" id="pj_${k}" value="${ph.joints[k] ?? ''}" placeholder="${cfg.start_pose[k] === undefined ? '' : cfg.start_pose[k].toFixed(0)}"></div>`).join('');
 }
 let cfg = null, since = 0, chatKey = '', mlogKey = null, streaming = false, servers = [], LABEL = {}, shown = 0;
-const OPTS = ['attempt_timeout_s', 'post_release_s', 'grip_delta', 'max_attempts_per_object', 'home_s'];
+const OPTS = ['attempt_timeout_s', 'post_release_s', 'grip_delta', 'release_delta', 'box_dwell_s', 'max_attempts_per_object', 'home_s'];
 const PHASE = {idle:['未連線',''], connecting:['連線中','warn'], ready:['待命','ok'], judging:['看桌面','run'], confirm:['等你確認','warn'],
                executing:['執行中','run'], homing:['回原位','run'], done:['完成','ok'], stopped:['已停止','warn'], error:['錯誤','bad']};
 const BOX = {'red box': '#dc4b3e', 'blue basket': '#3b82f6'};
@@ -559,7 +561,8 @@ function chatHTML(a, tp, canAct) {
     say += '。';
     let tool = '';
     if (x.sentence) {
-      if (x.object) say += `下一步夾 <b>${esc(zh(x.object))}</b>，放到 ${esc(x.dest)}。`;
+      // with a next step, only that is said; what is still on the table is in the picture and in Qwen's raw answer
+      if (x.object) say = (add.length ? say.slice(0, say.indexOf('。') + 1) : '') + `下一步夾 <b>${esc(zh(x.object))}</b>，放到 ${esc(x.dest)}。`;
       const st = last && tp === 'confirm' ? 'wait' : last && tp === 'executing' ? 'live' : '';
       let r = '';
       if (st === 'wait') r = `<div class="r">要執行這個動作嗎？<button class="btn pri sm" data-act="approve">執行</button><button class="btn sm" data-act="stop">停止</button></div>`;

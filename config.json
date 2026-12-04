@@ -37,6 +37,7 @@
       "sentence": "Pick up the cotton ball and place it in the blue basket"
     }
   ],
+  "scene_note": "The table is covered with a plain green cloth with fold lines; the cloth is the table surface, never an object.",
   "ignore_words": [
     "box",
     "basket",
@@ -91,6 +92,8 @@
   "timing": {
     "attempt_timeout_s": 45,
     "grip_delta": 12,
+    "release_delta": 6,
+    "box_dwell_s": 8,
     "release_s": 1.0,
     "post_release_s": 2.0,
     "home_s": 1.5,

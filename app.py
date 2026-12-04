@@ -681,7 +681,7 @@ class Agent:
         p = self.planner = GoalPlanner(task=task, url=vlm['url'], backend=vlm['backend'], model=vlm['model'], objects=list(objects),
                                        places=tuple(CFG['places']), views='ext', top_view=False, order='llm', parse='quote',
                                        dynamic=not o.get('fixed_objects', True), others_add_known=False, skill_stats=True,
-                                       absent_is_done=True)
+                                       absent_is_done=True, scene_note=CFG.get('scene_note', ''))
         p.confirm_n = 1
         # fixed_objects off: the five kinds are only the starting list. Every judgement also asks "what else is on the
         # table"; a thing outside the list is added (seen once is enough: the picture is still) and gets its container
@@ -801,6 +801,7 @@ class Agent:
                     raise RuntimeError(ARMP.message or 'policy 沒有開始執行')
                 end = self._watch(o, dest)
                 j['result'] = end
+                (self.run_dir / f'attempt_{k:03d}_trace.json').write_text(json.dumps(dict(sentence=sent, result=end, columns=['t', 'gripper', 'shoulder_pan'], rows=self.trace)))
                 # ---- home
                 # with a photo pose the return move goes straight there (rollout_agent.py reads reset_to.json when
                 # /reset arrives): one move instead of start pose -> photo pose. After the picture: back to the start.
@@ -876,37 +877,64 @@ class Agent:
         t0 = time.time()
         hi = lo = None
         closed = False
-        opened_at = None
+        opened_at = cand = None
         regrasps, over = 0, None
         zones = CFG.get('release_zones') or {}
+        use_zones = bool(zones) and o.get('release_over_box', True)
+        zmin = min(z[0] for z in zones.values()) if zones else None
+        # A release over a container is often a small opening: in 27 of the 500 real episodes (cotton ball 16, glass
+        # bottle 10) the jaws open by only 3..10 over the basket, under grip_delta, so the release was never seen and
+        # the policy ran on to the time limit. Over a container an opening of release_delta (6) counts, once it has
+        # lasted 0.3 s, and stays counted (closing again afterwards = the policy going for the next thing). Over the
+        # table the larger grip_delta still applies (a re-grasp). Two more ends, for a release too small to see:
+        # the arm leaves the container again, or it has been over one for box_dwell_s (in the real episodes the
+        # release comes within 4.8 s of arriving in 99 %). All three only well inside the zones (4 deg past the near
+        # edge; real releases start at 34 deg, the edge is 29): a thing lying at the edge is grasped at about 30 deg.
+        rel_d = float(o.get('release_delta', 6.0)) if use_zones else o['grip_delta']
+        dwell_s = float(o.get('box_dwell_s', 8.0))
+        in_zone_s, t_prev, last_box = 0.0, t0, None
+        self.trace = trace = []
 
         def over_box(pan):
-            if not zones or not o.get('release_over_box', True) or pan is None:
+            if not use_zones or pan is None:
                 return 'any'
-            if pan < min(z[0] for z in zones.values()):
+            if pan < zmin:
                 return None
             return next((b for b, z in sorted(zones.items(), key=lambda kv: kv[1][1]) if pan < z[1]), max(zones, key=lambda b: zones[b][1]))
         while True:
             time.sleep(0.05)
-            el = time.time() - t0
+            now = time.time()
+            el, dt, t_prev = now - t0, now - t_prev, now
             tel = telemetry()
             g = (tel or {}).get('state', {}).get('gripper')
+            pan = (tel or {}).get('state', {}).get('shoulder_pan')
+            left = None
             if g is not None:
+                box = over_box(pan)
+                deep = box is not None and (not use_zones or pan >= zmin + 4)
+                if not trace or el - trace[-1][0] >= 0.1:
+                    trace.append((round(el, 2), round(g, 1), None if pan is None else round(pan, 1)))
                 hi = g if hi is None else max(hi, g)
                 if not closed and hi - g >= o['grip_delta']:
                     closed, lo = True, g
-                if closed:
+                if closed and opened_at is None:
                     lo = min(lo, g)
-                    if g - lo >= o['grip_delta']:
-                        if opened_at is None:
-                            box = over_box((tel or {}).get('state', {}).get('shoulder_pan'))
-                            if box is None:                  # opened over the table: dropped it / letting go to grasp again
-                                regrasps += 1
-                                closed, hi, lo = False, g, None
-                            else:
-                                opened_at, over = time.time(), box
+                    if box is not None and g - lo >= (rel_d if deep else o['grip_delta']):
+                        cand = now if cand is None else cand
+                        if now - cand >= 0.3:
+                            opened_at, over = cand, box
                     else:
-                        opened_at = None
+                        cand = None
+                        if box is None and g - lo >= o['grip_delta']:   # opened over the table: dropped it / letting go to grasp again
+                            regrasps += 1
+                            closed, hi, lo, in_zone_s, last_box = False, g, None, 0.0, None
+                    if closed and use_zones and opened_at is None:
+                        if deep:
+                            in_zone_s, last_box = in_zone_s + dt, box
+                            if in_zone_s >= dwell_s:
+                                left = f'在 {box} 上方停了 {dwell_s:.0f} 秒，沒有看到夾爪放開'
+                        elif in_zone_s >= 0.5 and pan is not None and pan < zmin - 5:
+                            left = f'到過 {last_box} 上方後離開，沒有看到夾爪放開'
             with self.lock:
                 self.attempt_info = dict(seconds=round(el, 1), gripper=None if g is None else round(g, 1), closed=closed,
                                          released=opened_at is not None, limit=o['attempt_timeout_s'], regrasps=regrasps)
@@ -914,10 +942,13 @@ class Agent:
                 return '操作者停止'
             if self.end_attempt.is_set():
                 return '操作者結束這次嘗試'
-            if opened_at is not None and time.time() - opened_at >= o['release_s'] + o['post_release_s']:
+            tail = f'（{el:.0f} 秒' + (f'，中途重夾 {regrasps} 次' if regrasps else '')
+            if opened_at is not None and now - opened_at >= o['release_s'] + o['post_release_s']:
                 where = '夾爪已放開' if over == 'any' else f'在 {over} 上方放開'
                 wrong = f'，指令是 {dest}' if dest in zones and over in zones and over != dest else ''
-                return f'{where}（{el:.0f} 秒' + (f'，中途重夾 {regrasps} 次' if regrasps else '') + wrong + '）'
+                return where + tail + wrong + '）'
+            if left:
+                return left + tail + '）'
             if el >= o['attempt_timeout_s']:
                 return f"逾時 {o['attempt_timeout_s']:.0f} 秒" + (f'（重夾 {regrasps} 次，沒有在容器上方放開）' if regrasps else '（夾過但沒放開）' if closed else '（夾爪沒有閉合）')
             if not ARMP.active or ARMP.state not in ('running',):

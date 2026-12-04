@@ -177,6 +177,8 @@ class GoalPlanner(PlannerBase):
     view_names: tuple = ('exterior camera', 'wrist camera')   # how the two pictures are described to the VLM (views='all')
     others_add_known: bool = True         # a known kind named under "what else is there" counts as one more object of that
                                           #   kind; False: it only counts as seen (the count question decides how many)
+    scene_note: str = ''                  # a sentence about the scene put into the where-is-each-object question
+                                          #   (the real table's green cloth was reported as the gauze by Qwen 9b)
     absent_is_done: bool = False          # containers nobody can see into: an object the VLM does not report on the table
                                           #   (any answer but 'table'; this is for judging with the arm at its start pose and
                                           #   the jaws empty, and what it says about the inside of a container is not trusted:
@@ -450,6 +452,8 @@ class GoalPlanner(PlannerBase):
     def estimate(self, images, image_desc):
         q = ESTIMATE_PROMPT.format(images=image_desc, places=', '.join(f'"{p}"' for p in self.places),
                                    objects=', '.join(self.objects))
+        if self.scene_note:
+            q = q.replace('\nObjects: ', '\n' + self.scene_note.strip() + '\nObjects: ')
         if self.support:
             q = q.replace('Reply ONLY JSON', SUPPORT_NOTE.format(example=self.objects[0] if self.objects else 'the box') + 'Reply ONLY JSON')
         r = self._post(dict(system='', images=images, text=q, max_new_tokens=200, temperature=0.0, thinking=False))
