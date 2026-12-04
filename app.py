@@ -363,6 +363,7 @@ def apply_roi(img, roi):
 # ------------------------------------------------------------------ experiment records (the 實驗 tab)
 # One row per trial: which weights, how many of the things on the table were put away, how long the whole run took.
 EXP_FILE = HERE / ('experiments_dry.json' if DRY else 'experiments.json')
+EXP_SUMMARY_FILE = HERE / ('experiments_summary_dry.json' if DRY else 'experiments_summary.json')
 _exp_lock = threading.Lock()
 try:
     EXPS = json.loads(EXP_FILE.read_text())
@@ -371,11 +372,41 @@ except (OSError, ValueError):
 _exp_v = [0]
 
 
+def exp_summary():
+    """The four numbers the 實驗 tab shows, per pi0.5 weights + planner model. A trial succeeded when every thing on the
+    table was put away (done >= total, after the operator's corrections); the mean time counts successful trials only.
+    Call with _exp_lock held."""
+    groups = {}
+    for r in EXPS:
+        groups.setdefault((r.get('weights', '?'), r.get('planner') or '?'), []).append(r)
+    out = []
+    for (w, p), l in groups.items():
+        ok = [r for r in l if r['done'] >= r['total']]
+        done, total = sum(r['done'] for r in l), sum(r['total'] for r in l)
+        out.append(dict(weights=w, planner=p, trials=len(l), succeeded=len(ok), success_rate=round(len(ok) / len(l), 4),
+                        items_done=done, items_total=total, item_rate=round(done / total, 4) if total else None,
+                        mean_seconds_succeeded=round(sum(r['seconds'] for r in ok) / len(ok), 1) if ok else None))
+    return out
+
+
+def _write_json(path, data):
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
+    os.replace(tmp, path)
+
+
+def exp_write_summary():
+    _write_json(EXP_SUMMARY_FILE, dict(updated=time.strftime('%Y-%m-%d %H:%M:%S'), groups=exp_summary()))
+
+
 def exp_write():
-    tmp = EXP_FILE.with_name(EXP_FILE.name + '.tmp')
-    tmp.write_text(json.dumps(EXPS, indent=1, ensure_ascii=False))
-    os.replace(tmp, EXP_FILE)
+    _write_json(EXP_FILE, EXPS)
+    exp_write_summary()
     _exp_v[0] += 1
+
+
+with _exp_lock:                 # the summary file matches the records from the start, not only after the next trial
+    exp_write_summary()
 
 
 EXP_COLS = ('id', 'time', 'weights', 'yaml', 'planner', 'task', 'done', 'total', 'seconds', 'attempts', 'result', 'auto_done', 'auto_total',
@@ -667,6 +698,7 @@ class Agent:
         meta = dict(task=task, objects=list(objects), places=CFG['places'], vlm=vlm, model=ARMP.model, opts=o, view=view, started=time.strftime('%Y-%m-%dT%H:%M:%S'))
         (self.run_dir / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False))
         result, n_attempts = 'stopped', 0
+        there = False                 # the return move after the last attempt ended at the photo pose
         try:
             # ---- what does the task ask for: the planner model reads the task text and gives every kind a container
             # (or none). A task that names no container at all ("clean up the table") parses to "nothing has to go
@@ -691,11 +723,14 @@ class Agent:
                 k = len(self.judges) + 1
                 self.set('judging', f'第 {k} 次判斷：看桌面')
                 t_pose = 0.0
-                if photo:                     # jaws out of the picture; then straight back while the model thinks
+                if photo and there and self.at_photo and self._move_id is None:
+                    t_pose = t_there      # the return move went straight to the photo pose
+                elif photo:                   # jaws out of the picture; then straight back while the model thinks
                     t_pose = self._move(photo) + 0.3
                 elif self.at_photo or self._move_id:
                     t_pose = self._move(None) + 0.3
                 img, raw = self.frames(after=t_pose)
+                there = False
                 if photo:
                     self._move(None, wait=False)
                 seen = apply_roi(img['third'], view['roi'])
@@ -767,13 +802,22 @@ class Agent:
                 end = self._watch(o, dest)
                 j['result'] = end
                 # ---- home
-                self.set('homing', f'這次嘗試結束（{end}），手臂回起始姿勢')
-                if not self.stop_flag.is_set():          # stop() has already sent /reset
+                # with a photo pose the return move goes straight there (rollout_agent.py reads reset_to.json when
+                # /reset arrives): one move instead of start pose -> photo pose. After the picture: back to the start.
+                self.set('homing', f'這次嘗試結束（{end}），手臂' + ('移到拍照姿勢' if photo else '回起始姿勢'))
+                if not self.stop_flag.is_set():          # stop() has already sent /reset (to the start pose)
+                    if photo:
+                        self.at_photo = there = True
+                        if not DRY:
+                            tmp = PREVIEW / 'reset_to.json.tmp'
+                            tmp.write_text(json.dumps(dict(t=time.time(), joints=photo)))
+                            os.replace(tmp, PREVIEW / 'reset_to.json')
                     ARMP.send('/reset')
                 ARMP.wait_state(('resetting',), 5)
                 if not ARMP.wait_state(('ready',), 60):
                     raise RuntimeError(ARMP.message or '手臂沒有回到起始姿勢，請檢查手臂')
-                time.sleep(o['settle_s'])
+                t_there = time.time() + 0.3
+                time.sleep(max(o['settle_s'], 0.3) if there else o['settle_s'])
                 self._save()
             if self.stop_flag.is_set():
                 result = 'stopped'
@@ -957,6 +1001,8 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         if u.path in ('/', '/index.html'):
             self._send(200, (HERE / 'index.html').read_bytes(), 'text/html; charset=utf-8')
+        elif u.path in ('/docs', '/docs/', '/docs/index.html'):          # the architecture page
+            self._send(200, (HERE / 'docs' / 'index.html').read_bytes(), 'text/html; charset=utf-8')
         elif u.path == '/api/config':
             self._json(dict(task=CFG['task'], objects=CFG['objects'], places=CFG['places'], timing=CFG['timing'], vlm=CFG['vlm'],
                             models=load_models(), view=VIEW, start_pose=START_POSE, trained=sorted(TRAINED), default_task=CFG['task'], default_yaml=CFG.get('default_yaml'), weights_dir=str(WEIGHTS_DIR)))
@@ -967,12 +1013,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, (f if f.is_file() else HERE / 'real_third.jpg').read_bytes(), 'image/jpeg')
         elif u.path == '/api/experiments':
             with _exp_lock:
-                self._json(dict(trials=list(EXPS)))
+                self._json(dict(trials=list(EXPS), summary=exp_summary()))
         elif u.path == '/api/experiments.csv':
             self.send_response(200)
             body = exp_csv()
             self.send_header('Content-Type', 'text/csv; charset=utf-8')
             self.send_header('Content-Disposition', f'attachment; filename="so101_experiments_{time.strftime("%Y%m%d_%H%M")}.csv"')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif u.path == '/api/experiments.json':
+            with _exp_lock:
+                body = json.dumps(dict(summary=exp_summary(), trials=EXPS), indent=1, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Disposition', f'attachment; filename="so101_experiments_{time.strftime("%Y%m%d_%H%M")}.json"')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)

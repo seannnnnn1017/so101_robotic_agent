@@ -175,6 +175,7 @@
   <span id="phase" class="pill">…</span>
   <span id="msg"></span>
   <div class="dev" id="dev"></div>
+  <a class="btn quiet" href="/docs" target="_blank" rel="noopener" title="Harness 架構說明（另開分頁）" style="text-decoration:none">架構說明</a>
   <button class="btn" id="bSet" title="設定">⚙ 設定</button>
   <button class="btn danger" id="bStop" title="停止並讓手臂回起始姿勢（Esc）">■ 停止並回原位</button>
 </header>
@@ -257,7 +258,7 @@
     <div class="pane" id="pane-exp">
       <div class="pi">
         <h3>實驗紀錄</h3>
-        <p>擺好桌面後按「開始一次試驗」：agent 以 YOLO 模式跑完整個任務，結束時自動記下完成幾個物品和總時間。紀錄依 pi0.5 權重分開統計。</p>
+        <p>擺好桌面後按「開始一次試驗」：agent 以 YOLO 模式跑完整個任務，結束時自動記下完成幾個物品和總時間。紀錄依「pi0.5 權重＋規劃模型」的組合分開統計。</p>
         <div class="exp-go">
           <div><label class="f">任務文字</label><input class="cell" id="expTask" style="width:100%;padding:8px 10px;font-size:14px"></div>
           <div><label class="f">桌上物品數</label><input type="number" id="expTotal" min="1" max="50" step="1"></div>
@@ -266,7 +267,7 @@
         <div class="exp-now" id="expNow"></div>
         <div class="hint" style="margin-top:8px">時間從送出任務算到最後一次判斷（含 Qwen 判斷和回原位，不含最後收尾）。完成數是 Qwen 從側面相機看「曾在桌上、最後不在桌上」的數量，它看不到盒子裡面；放錯盒子或掉到桌外時，請直接在表格裡改成實際數字。中途按停止的試驗也會記下來，不算數的請刪掉。</div>
         <div id="expOut"></div>
-        <div class="row" style="margin-top:18px"><a class="btn sm" href="/api/experiments.csv" style="text-decoration:none">下載 CSV</a><span class="hint">每次試驗的判斷照片和過程在 Thor 的 runs/＜編號＞/</span></div>
+        <div class="row" style="margin-top:18px"><a class="btn sm" href="/api/experiments.csv" style="text-decoration:none">下載 CSV</a><a class="btn sm" href="/api/experiments.json" style="text-decoration:none">下載 JSON</a><span class="hint">每次試驗的判斷照片和過程在 Thor 的 runs/＜編號＞/</span></div>
       </div>
     </div>
   </div>
@@ -473,20 +474,20 @@ $('expOut').addEventListener('click', e => {
 });
 const RES = {done: ['agent 判定完成', 'ok'], stopped: ['操作者停止', 'warn'], stuck: ['卡住', 'warn'], gave_up: ['有放棄的種類', 'warn'], max_attempts: ['達嘗試上限', 'warn'], error: ['錯誤', 'bad']};
 async function loadExp(current) {
-  const {trials} = await (await fetch('/api/experiments')).json();
+  const {trials, summary} = await (await fetch('/api/experiments')).json();
+  const sums = new Map(summary.map(g => [`${g.weights}\n${g.planner}`, g]));      // computed by the server, same as the JSON export
   const by = new Map();
-  trials.forEach(t => { if (!by.has(t.weights)) by.set(t.weights, []); by.get(t.weights).push(t); });
+  trials.forEach(t => { const g = `${t.weights}\n${t.planner || '?'}`; if (!by.has(g)) by.set(g, []); by.get(g).push(t); });
   const keys = [...by.keys()].sort((x, y) => (y === current) - (x === current) || by.get(y).at(-1).time.localeCompare(by.get(x).at(-1).time));
   $('expOut').innerHTML = keys.length ? keys.map(k => {
-    const l = by.get(k), n = l.length, full = l.filter(t => t.done >= t.total).length;
-    const d = l.reduce((a, t) => a + t.done, 0), tot = l.reduce((a, t) => a + t.total, 0), sec = l.reduce((a, t) => a + t.seconds, 0) / n;
-    const fs = l.filter(t => t.done >= t.total), fsec = fs.length ? fs.reduce((a, t) => a + t.seconds, 0) / fs.length : null;
-    return `<div class="wsec"><h4>${esc(k)}${k === current ? '<span class="hint">目前選的權重</span>' : ''}</h4>
+    const l = by.get(k), g = sums.get(k), n = g.trials, full = g.succeeded, d = g.items_done, tot = g.items_total, sec = g.mean_seconds_succeeded;
+    const [kw, kp] = k.split('\n');
+    return `<div class="wsec"><h4>${esc(kw)}<span class="hint">規劃模型 ${esc(kp)}</span>${k === current ? '<span class="hint">目前選的組合</span>' : ''}</h4>
       <div class="stats">
         <div class="stat"><span>試驗次數</span><b>${n}</b></div>
         <div class="stat"><span>全部完成的試驗</span><b>${full}/${n}</b><small>${(100 * full / n).toFixed(0)}%</small></div>
         <div class="stat"><span>物品完成率</span><b>${d}/${tot}</b><small>${(100 * d / tot).toFixed(0)}%</small></div>
-        <div class="stat"><span>平均時間</span><b>${sec.toFixed(1)}</b><small>秒${fsec === null ? '' : `（全部完成的 ${fsec.toFixed(1)}）`}</small></div>
+        <div class="stat"><span>平均時間（只算全部完成的）</span><b>${sec === null ? '—' : sec.toFixed(1)}</b><small>${sec === null ? '還沒有全部完成的試驗' : '秒'}</small></div>
       </div>
       <table><thead><tr><th>#</th><th>開始時間</th><th>完成物品</th><th>總時間</th><th>指令次數</th><th>結束方式</th><th>規劃模型</th><th>備註</th><th></th></tr></thead><tbody>
       ${l.map((t, i) => [t, i]).reverse().map(([t, i]) => { const r = RES[t.result] || [t.result, 'warn']; return `<tr data-id="${esc(t.id)}">
@@ -649,8 +650,9 @@ async function refresh() {
   $('expNow').innerHTML = expRun ? `<span class="spin"></span><span>試驗進行中</span><span>經過 <b>${a.elapsed ?? 0}</b> 秒</span><span>第 <b>${a.judges.length}</b> 次判斷</span><span>不在桌上的種類 <b>${gone}</b></span><span>${esc(a.command || a.message || '')}</span>`
     : canAct ? '手臂待命中。擺好桌面後按「開始一次試驗」。' : busy ? '手臂正在執行別的工作。' : '先在左邊連線手臂。';
   const wNow = (cfg.models.find(m => m.yaml === (s.arm.model || $('model').value)) || {}).model || '';
-  if (a.exp_v !== expV || wNow !== expWeights) {
-    if (!$('expOut').contains(document.activeElement)) { expV = a.exp_v; expWeights = wNow; loadExp(wNow); }
+  const eNow = `${wNow}\n${$('vlmSel').value}`;          // trials are grouped by pi0.5 weights + planner model
+  if (a.exp_v !== expV || eNow !== expWeights) {
+    if (!$('expOut').contains(document.activeElement)) { expV = a.exp_v; expWeights = eNow; loadExp(eNow); }
   }
   // manual test log
   const mk = JSON.stringify(a.manual || []);

@@ -172,6 +172,7 @@ def main():
     lr.init_visualization = lambda *a, **k: None
     lr.shutdown_visualization = lambda *a, **k: None
 
+    out_dir = os.environ.get("PREVIEW_DIR", "/dev/shm/so101_agent")
     init0, reset0 = ctl.RolloutController.__init__, ctl.RolloutController._reset_robot
 
     def init(self, *a, **k):
@@ -196,12 +197,27 @@ def main():
                     duration_s = min(5.0, max(0.8, float((Path(__file__).parent / '.home_s').read_text())))
                 except (OSError, ValueError):
                     pass
-                return _f(hw, duration_s=duration_s, fps=fps)
+                # app.py may ask this one return move to end at the photo pose instead (reset_to.json, written just
+                # before /reset): the attempt ends -> photo pose -> picture -> start pose, without passing through
+                # the start pose first. The request is used once and never when it is older than 5 s.
+                home = hw.initial_position
+                try:
+                    f = Path(out_dir) / 'reset_to.json'
+                    cmd = json.loads(f.read_text())
+                    f.unlink()
+                    if home and time.time() - float(cmd.get('t', 0)) < 5.0:
+                        hw.initial_position = {**home, **{f'{k}.pos': float(v) for k, v in (cmd.get('joints') or {}).items()
+                                                          if f'{k}.pos' in home}}
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+                try:
+                    return _f(hw, duration_s=duration_s, fps=fps)
+                finally:
+                    hw.initial_position = home
             cls.return_to_initial_position = staticmethod(back)
 
     ctl.RolloutController.__init__ = init
     ctl.RolloutController._reset_robot = reset
-    out_dir = os.environ.get("PREVIEW_DIR", "/dev/shm/so101_agent")
     threading.Thread(target=writer, args=(out_dir,), daemon=True).start()
     threading.Thread(target=idle_reader, args=(out_dir,), daemon=True).start()
     sys.exit(lr.main())
