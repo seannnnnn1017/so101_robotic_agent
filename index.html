@@ -268,6 +268,46 @@
         <div class="hint" style="margin-top:8px">時間從送出任務算到最後一次判斷（含 Qwen 判斷和回原位，不含最後收尾）。完成數是 Qwen 從側面相機看「曾在桌上、最後不在桌上」的數量，它看不到盒子裡面；放錯盒子或掉到桌外時，請直接在表格裡改成實際數字。中途按停止的試驗也會記下來，不算數的請刪掉。</div>
         <div id="expOut"></div>
         <div class="row" style="margin-top:18px"><a class="btn sm" href="/api/experiments.csv" style="text-decoration:none">下載 CSV</a><a class="btn sm" href="/api/experiments.json" style="text-decoration:none">下載 JSON</a><span class="hint">每次試驗的判斷照片和過程在 Thor 的 runs/＜編號＞/</span></div>
+        <!-- planner model comparison (offline test of 2026-12-04; numbers from runs/_vlm_accuracy_20261204/compare_9b_27b.json) -->
+        <div class="wsec" id="cmpModels"><h4>規劃模型比較：qwen3.5:9b 與 qwen3.8:27b<span class="hint">離線測試 2026-12-04</span></h4>
+          <p class="hint">同一批照片、同一份提示詞（含桌布說明）、溫度 0，兩個模型都是 Q4_K_M。照片是 12/04 下午實際任務存下的 128 張側面相機判斷照片，答案由人工看圖標註。實機試驗的完成率在上面各組合的統計裡。</p>
+          <div class="stats">
+            <div class="stat"><span>整張全對（原圖，3 次）</span><b>128/128</b><small>9b</small><br><b>122/128</b><small>27b</small></div>
+            <div class="stat"><span>每次判斷時間（中位數）</span><b>2.5 秒</b><small>9b</small><br><b>4.1 秒</b><small>27b</small></div>
+            <div class="stat"><span>記憶體／載入時間</span><b>5.8 GB</b><small>9b，4.8 秒</small><br><b>17.4 GB</b><small>27b，10.6 秒</small></div>
+            <div class="stat"><span>任務理解（14 句 × 3 次）</span><b>39/42</b><small>9b</small><br><b>42/42</b><small>27b</small></div>
+          </div>
+          <table><thead><tr><th>物品辨識：整張照片五種全對</th><th>9b</th><th>27b</th></tr></thead><tbody>
+            <tr><td>原圖第 1、2、3 次（三次答案完全相同）</td><td class="mono">128 / 128</td><td class="mono">122 / 128</td></tr>
+            <tr><td>調亮 12%</td><td class="mono">128 / 128</td><td class="mono">121 / 128</td></tr>
+            <tr><td>調暗 15%</td><td class="mono">128 / 128</td><td class="mono">119 / 128</td></tr>
+            <tr><td>畫面平移 3%</td><td class="mono">127 / 128</td><td class="mono">120 / 128</td></tr>
+            <tr><td>加雜訊並降低 JPEG 品質</td><td class="mono">127 / 128</td><td class="mono">119 / 128</td></tr>
+          </tbody></table>
+          <table style="margin-top:14px"><thead><tr><th>各物品（原圖 3 次合計）</th><th>9b 在桌上時有找到</th><th>9b 不在卻回報</th><th>27b 在桌上時有找到</th><th>27b 不在卻回報</th></tr></thead><tbody>
+            <tr><td>手術刀 knife</td><td class="mono">93 / 93</td><td class="mono">0 / 291</td><td class="mono">81 / 93</td><td class="mono">3 / 291</td></tr>
+            <tr><td>針筒 syringe</td><td class="mono">111 / 111</td><td class="mono">0 / 273</td><td class="mono">111 / 111</td><td class="mono">12 / 273</td></tr>
+            <tr><td>玻璃瓶 glass bottle</td><td class="mono">186 / 186</td><td class="mono">0 / 198</td><td class="mono">186 / 186</td><td class="mono">0 / 198</td></tr>
+            <tr><td>紗布 gauze</td><td class="mono">219 / 219</td><td class="mono">0 / 165</td><td class="mono">219 / 219</td><td class="mono">0 / 165</td></tr>
+            <tr><td>棉球 cotton ball</td><td class="mono">279 / 279</td><td class="mono">0 / 105</td><td class="mono">279 / 279</td><td class="mono">0 / 105</td></tr>
+          </tbody></table>
+          <p class="hint">27b 的錯誤集中在手術刀和針筒互相混淆：桌上只剩手術刀時回報成針筒，或兩者都回報。桌上五種都在或全空時，兩個模型都沒有錯。</p>
+          <table style="margin-top:14px"><thead><tr><th>桌上有清單外的東西（12/03 的 27 張，無框選範圍、手臂在畫面裡）</th><th>9b 全對</th><th>27b 全對</th><th>錯的內容</th></tr></thead><tbody>
+            <tr><td>第二把手術刀</td><td class="mono">8 / 8</td><td class="mono">0 / 8</td><td>27b 每張都多報紗布</td></tr>
+            <tr><td>只有鉗子、剪刀</td><td class="mono">6 / 6</td><td class="mono">3 / 6</td><td>27b 多報針筒、手術刀、玻璃瓶</td></tr>
+            <tr><td>美工刀（桌上沒有手術刀）</td><td class="mono">0 / 5</td><td class="mono">0 / 5</td><td>兩者都回報 knife</td></tr>
+            <tr><td>透明手套</td><td class="mono">0 / 6</td><td class="mono">0 / 6</td><td>兩者都回報紗布，各有 2 張多報針筒</td></tr>
+            <tr><td>空桌</td><td class="mono">2 / 2</td><td class="mono">2 / 2</td><td>—</td></tr>
+            <tr><td>合計</td><td class="mono">16 / 27</td><td class="mono">5 / 27</td><td></td></tr>
+          </tbody></table>
+          <table style="margin-top:14px"><thead><tr><th>任務理解（每句 3 次，看每種物品的目的地是否正確）</th><th>9b</th><th>27b</th></tr></thead><tbody>
+            <tr><td>英文 10 句（分類、指定物品、除外、先後順序、不要碰）</td><td class="mono">30 / 30</td><td class="mono">30 / 30</td></tr>
+            <tr><td>中文 4 句</td><td class="mono">9 / 12</td><td class="mono">12 / 12</td></tr>
+            <tr><td>每句花的時間（各句中位數的範圍）</td><td class="mono">2.7 – 7.5 秒</td><td class="mono">4.9 – 9.9 秒</td></tr>
+          </tbody></table>
+          <p class="hint">9b 的 3 次錯誤是同一句「把尖銳的物品放進紅色盒子，其他物品放進藍色籃子」：針筒被分到藍色籃子（英文同一句是對的）。測試時另外發現兩個程式問題，測試後已修正：中文的「不要碰」兩個模型都有寫出來，但引文檢查只認英文字，會把這個限制丟掉；9b 對任務沒提到的物品不寫目的地（14 句中有 6 句），程式當成未知而不是不用動。</p>
+          <p class="hint">原始結果和評分程式在 Thor 的 runs/_vlm_accuracy_20261204/（compare_9b_27b.json、score_cmp.py）。</p>
+        </div>
       </div>
     </div>
   </div>

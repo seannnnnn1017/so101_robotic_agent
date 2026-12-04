@@ -430,11 +430,16 @@ class GoalPlanner(PlannerBase):
                                 thinking=False))
             d = self._json(r.get('text', ''))
             goal = {o: self._norm_place(self._lookup(d.get('goal'), o)) for o in self.objects}
+            goal = {o: 'any' if v == 'unknown' else v for o, v in goal.items()}     # a kind the model left out of "goal" (Qwen3.5-9B does that for kinds the task does not name) is not to be moved
             cons = [c for c in (d.get('constraints') or []) if isinstance(c, dict) and c.get('type') in ('before', 'count', 'forbid')]
             if self.parse == 'quote':        # evidence check (pure code): the quoted words must be words of the task
+                # a task in another script (Chinese "不要碰玻璃瓶") has no such words: there the quote, without spaces and
+                # punctuation, must be a piece of the task text
                 tw = set(re.findall(r'[a-z0-9]+', self.task.lower()))
+                flat = lambda t: re.sub(r'[\W_]+', '', str(t).lower())
                 cons = [{k: v for k, v in c.items() if k != 'quote'} for c in cons
-                        if (qw := re.findall(r'[a-z0-9]+', str(c.get('quote', '')).lower())) and all(w in tw for w in qw)]
+                        if ((qw := re.findall(r'[a-z0-9]+', str(c.get('quote', '')).lower())) and all(w in tw for w in qw))
+                        or (flat(c.get('quote', '')) and flat(c.get('quote', '')) in flat(self.task))]
             for c in cons:
                 for k in ('first', 'then', 'objects'):
                     if k in c:
