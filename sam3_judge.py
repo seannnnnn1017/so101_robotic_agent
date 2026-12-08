@@ -23,6 +23,12 @@ PROMPTS = {'knife': ['scalpel', 'knife'], 'syringe': ['syringe'], 'glass bottle'
 THRESHOLD = 0.5           # an instance counts when its score is at least this (per kind: THRESHOLDS)
 THRESHOLDS = {}
 EXCLUSIVE_MIN, EXCLUSIVE_IOU = 0.2, 0.6     # see Sam3Judge._exclusive
+# open list: every thing on the table that no listed kind explains. 'small object' scored 0.75-0.96 on real things
+# (box cutter, bottle cap, earbud case, earbuds, screwdriver, pliers, scissors, glove) and 0.5-0.9 only on what pokes
+# into the picture at its edge (a container's rim, the robot's base): those lie along the border and are dropped
+# (rims / the base have >= 45 % of their mask within BORDER_PX of the border; real things, also a screwdriver that
+# reaches out of the picture, <= 1 %).
+GENERIC_PROMPT, GENERIC_MIN, BORDER_PX, BORDER_FRAC = 'small object', 0.72, 8, 0.2
 RAW_THRESHOLD = 0.05      # everything above this is returned, so thresholds can be studied afterwards
 
 
@@ -100,9 +106,36 @@ class Sam3Judge:
         return {name: bool(v) and v[0]['score'] >= th.get(name, t0) for name, v in inst.items()}
 
 
-def overlay(rgb, inst, state, threshold=None, thresholds=None):
+def _same_thing(a, b):
+    return int((a['mask'] & b['mask']).sum()) >= 0.5 * min(a['area'], b['area'])
+
+
+def unknown_things(generic, counted, inside=None, min_score=GENERIC_MIN):
+    """generic: the instances of GENERIC_PROMPT; counted: the instances that already count as a listed kind (both
+    with masks). inside: bool picture, True where the planner's region is (None: the whole picture).
+    -> the generic instances that are something else, best first; each gets 'c' = (x, y) of its box centre."""
+    import cv2
+    h, w = generic[0]['mask'].shape if generic else (0, 0)
+    safe = None
+    if generic:
+        ok = np.ones((h, w), np.uint8) if inside is None else inside.astype(np.uint8)
+        ok[0, :] = ok[-1, :] = 0; ok[:, 0] = ok[:, -1] = 0
+        safe = cv2.erode(ok, np.ones((2 * BORDER_PX + 1, 2 * BORDER_PX + 1), np.uint8)) > 0
+    out = []
+    for d in sorted(generic, key=lambda d: -d['score']):
+        if d['score'] < min_score or int((d['mask'] & ~safe).sum()) >= BORDER_FRAC * d['area']:
+            continue
+        if any(_same_thing(d, c) for c in counted) or any(_same_thing(d, o) for o in out):
+            continue
+        d['c'] = ((d['box'][0] + d['box'][2]) / 2, (d['box'][1] + d['box'][3]) / 2)
+        out.append(d)
+    return out
+
+
+def overlay(rgb, inst, state, threshold=None, thresholds=None, things=()):
     """The picture with the mask / box of every instance that counted (for the page and the run folder); a kind that
-    did not count gets a thin grey box around its best candidate. -> RGB uint8."""
+    did not count gets a thin grey box around its best candidate. things: [(label, instance)] found by the generic
+    prompt (open list), drawn in white. -> RGB uint8."""
     import cv2
     th = thresholds if thresholds is not None else THRESHOLDS
     t0 = THRESHOLD if threshold is None else threshold
@@ -117,4 +150,11 @@ def overlay(rgb, inst, state, threshold=None, thresholds=None):
             x0, y0, x1, y1 = [int(x) for x in d['box']]
             cv2.rectangle(img, (x0, y0), (x1, y1), c if on else grey, 2 if on else 1)
             cv2.putText(img, f"{name} {d['score']:.2f}", (x0, max(12, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, c if on else grey, 1, cv2.LINE_AA)
+    for label, d in things:
+        c = (255, 255, 255)
+        img[d['mask']] = (0.6 * img[d['mask']] + 0.4 * np.array((250, 220, 60))).astype(np.uint8)
+        x0, y0, x1, y1 = [int(x) for x in d['box']]
+        cv2.rectangle(img, (x0, y0), (x1, y1), c, 2)
+        cv2.putText(img, f"{label} {d['score']:.2f}", (x0, max(12, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(img, f"{label} {d['score']:.2f}", (x0, max(12, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, c, 1, cv2.LINE_AA)
     return img

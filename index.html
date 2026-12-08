@@ -592,7 +592,7 @@ $('settings').addEventListener('click', e => { if (e.target === $('settings')) $
 const fixedHint = () => $('fixedHint').textContent = $('fixed').checked
   ? '開：只處理下面清單裡的種類，其他東西一律忽略。判斷最穩、每輪最快。'
   : cfg.judge === 'sam3'
-  ? '關：下面的清單只是起始清單。第一輪和準備宣告完成前，Qwen 會看一次圖、列出清單外的東西；SAM 3 找得到的會加進來（由任務文字決定放哪個盒子），之後每輪由 SAM 3 追蹤。SAM 3 找不到的不會處理，只會在結果裡列出來。pi0.5 沒學過那些句子，不一定夾得起來。那兩輪各多約 5–10 秒，其他輪和固定時一樣快。'
+  ? '關：下面的清單只是起始清單。每一輪 SAM 3 都會另外找出桌上「不屬於清單」的東西；出現新的東西時，把那一小塊畫面給 Qwen 取名，由任務文字決定放哪個盒子，之後用位置追蹤它。貼著畫面邊緣的東西（盒子邊、手臂底座）不算。pi0.5 沒學過那些句子，不一定夾得起來。只有出現新東西的那一輪會多幾秒。'
   : '關：下面的清單只是起始清單，每次判斷都會多問「桌上還有什麼」；清單外的東西會加進來，由任務文字決定放哪個盒子。pi0.5 沒學過那些句子，不一定夾得起來；每輪判斷約 12 秒（固定時約 3 秒）。盒子、桌面、手臂這類名稱不會被加進來。';
 $('fixed').onchange = () => { localStorage.fixed = $('fixed').checked ? '' : 'off'; fixedHint(); };
 document.querySelectorAll('#settings input[type=number]').forEach(i => i.onchange = () => localStorage['o_' + i.id] = i.value);
@@ -619,7 +619,7 @@ function chatHTML(a, tp, canAct) {
     const lines = Object.entries(by).map(([pl, ks]) => `<b>${ks.map(esc).join('、')}</b> → ${esc(pl)}`);
     let say = lines.length ? '我的理解：' + lines.join('；') + '。' : '這句任務裡我找不到要搬的東西。';
     if (u.skipped.length && lines.length) say += `${u.skipped.map(k => esc(zh(k))).join('、')}不處理。`;
-    if (u.defaulted) say += `<div class="meta" style="margin-top:3px">任務沒有指定放哪裡，所以我照這個場景的預設指示來分：${esc(cfg.default_task)}</div>`;
+    if (u.defaulted) say += `<div class="meta" style="margin-top:3px">任務沒有指定放哪裡，所以你要收的東西照這個場景的預設指示來分：${esc(cfg.default_task)}</div>`;
     parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="say" style="padding-top:4px">${say}</div></div></div>`);
   } else if (tp === 'judging') parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="say" style="padding-top:4px"><span class="dots"><i></i><i></i><i></i></span> 正在理解任務…</div></div></div>`);
   a.judges.forEach((x, i) => {
@@ -630,7 +630,7 @@ function chatHTML(a, tp, canAct) {
     if (off.length && on.length) say += `；${off.map(esc).join('、')}已不在桌上`;
     const add = Object.entries(x.added || {});
     if (add.length) say = `發現清單外的東西：${add.map(([k, v]) => `<b>${esc(k)}</b> → ${esc(v === 'any' || !v ? '不處理' : v)}`).join('、')}。` + say;
-    if (x.others && (x.others.unlocated || []).length) say += `<span class="hint">（Qwen 還看到 ${x.others.unlocated.map(esc).join('、')}，但 SAM 3 找不到，不處理）</span>`;
+    if (x.others && (x.others.ignored || []).length) say += `<span class="hint">（SAM 3 另外框到 ${x.others.ignored.length} 個東西，Qwen 看了認為不是物件，不處理）</span>`;
     if ((x.dropped || []).length) say += `<span class="hint">（${x.dropped.map(esc).join('、')}連續幾次沒看到，從清單移除）</span>`;
     say += '。';
     let tool = '';
@@ -645,7 +645,7 @@ function chatHTML(a, tp, canAct) {
       else if (x.result) r = `<div class="r">${esc(x.result)}</div>`;
       tool = `<div class="tool ${st}"><div class="t"><span class="ic">▶</span><div><div class="nm">pi0.5</div><div class="sen">${esc(x.sentence)}</div></div></div>${r}</div>`;
     } else if (x.action !== 'DONE' && x.result) tool = `<div class="tool"><div class="r">${esc(x.result)}</div></div>`;
-    parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="meta">第 ${x.n} 次判斷 · ${x.t} 秒 · ${x.sam3 ? `SAM 3 ${x.sam3.seconds} 秒 + Qwen（${x.others ? `看圖找清單外的東西 ${x.others.seconds} 秒，其餘只讀文字` : '只讀文字'}）共 ${x.seconds} 秒` : `Qwen ${x.seconds} 秒`}</div>
+    parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="meta">第 ${x.n} 次判斷 · ${x.t} 秒 · ${x.sam3 ? `SAM 3 ${x.sam3.seconds} 秒 + Qwen（${x.others ? `替新發現的東西取名 ${x.others.seconds} 秒，其餘只讀文字` : '只讀文字'}）共 ${x.seconds} 秒` : `Qwen ${x.seconds} 秒`}</div>
       <div class="look"><img src="/runs/${a.run}/judge_${String(x.n).padStart(3, '0')}_${x.sam3 ? 'sam3' : 'third'}.jpg" alt="">
       <div style="flex:1;min-width:0"><div class="say">${say}</div>${tool}
       <details class="raw" data-n="${x.n}"><summary>${x.sam3 ? 'SAM 3 的分數與規劃紀錄' : 'Qwen 的原始回答'}</summary><pre>${esc(x.raw)}\n${esc(x.notes)}</pre></details></div></div></div></div>`);

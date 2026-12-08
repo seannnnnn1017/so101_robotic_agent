@@ -91,64 +91,176 @@ def sam3():
         return _SAM3
 
 
-def sam3_look(rgb, names, dyn=None):
-    """-> (on: {name: bool}, scores: {name: best score}, picture with the masks as JPEG bytes, seconds).
-    dyn: things outside config.json that were added during the task: {name: dict(prompts, threshold)}."""
-    from sam3_judge import Sam3Judge, overlay
+def sam3_look(rgb, names, generic=False, inside=None):
+    """One SAM 3 pass over the picture. names: the kinds found by their own prompt (config.json "judge").
+    -> (inst, on: {name: bool}, unknown: things on the table that no listed kind explains (generic=True), seconds)"""
+    import sam3_judge as sj
+    t = time.time()
+    prompts = {x: JUDGE['prompts'].get(x) or [x] for x in names}
+    if generic:
+        prompts['\0generic'] = [sj.GENERIC_PROMPT]
+    inst = sam3().detect(rgb, prompts, keep_masks=True, exclusive=False)
+    gen = inst.pop('\0generic', [])
+    sj.Sam3Judge._exclusive(inst)
+    on = sj.Sam3Judge.table_state(inst, JUDGE['threshold'], JUDGE['thresholds'])
+    counted = [d for x, v in inst.items() for d in v if d['score'] >= JUDGE['thresholds'].get(x, JUDGE['threshold'])]
+    unknown = sj.unknown_things(gen, counted, inside) if generic else []
+    return inst, on, unknown, round(time.time() - t, 2)
+
+
+def sam3_picture(rgb, inst, on, things=()):
+    from sam3_judge import overlay
     from PIL import Image
-    t = time.time()
-    dyn = dyn or {}
-    th = {**JUDGE['thresholds'], **{n: d['threshold'] for n, d in dyn.items()}}
-    inst = sam3().detect(rgb, {x: dyn[x]['prompts'] if x in dyn else (JUDGE['prompts'].get(x) or [x]) for x in names}, keep_masks=True,
-                         first={x for x in names if x not in dyn})
-    on = Sam3Judge.table_state(inst, JUDGE['threshold'], th)
     buf = io.BytesIO()
-    Image.fromarray(overlay(rgb, inst, on, JUDGE['threshold'], th)).save(buf, 'JPEG', quality=90)
-    return on, {x: (v[0]['score'] if v else 0.0) for x, v in inst.items()}, buf.getvalue(), round(time.time() - t, 2)
+    Image.fromarray(overlay(rgb, inst, on, JUDGE['threshold'], JUDGE['thresholds'], things)).save(buf, 'JPEG', quality=90)
+    return buf.getvalue()
 
 
-OPEN_MIN_SCORE = 0.25      # a thing the planner model names is followed by SAM 3 only if SAM 3 finds it at least this well
+# ---- open list (fixed object types off, SAM 3 mode). Finding things is SAM 3's job every round (the generic prompt);
+# the planner model is only asked to NAME a thing when a new one appears, from a close-up of that thing, so that the
+# task text can decide its container. A thing is followed by where it is, not by its name: Qwen called a box cutter
+# "scissors" one time and "knife" the next, and SAM 3's score for "scissors" fell from 0.98 to 0.59 when it was turned.
+NAME_PROMPT = """You are the perception module of a tabletop robot.
+Image 1: the robot's table (covered with a green cloth) from the side camera; ONE thing on it is marked with a white box.
+Image 2: a close-up of that thing.
+Name the thing with a short common name (1-3 words, e.g. "screwdriver", "bottle cap"). Judge its real size from image 1: everything on this table is hand-sized or smaller.
+If the box holds no separate thing at all (only the cloth, a cable, a part of the robot or of a container), answer "none".
+Reply ONLY JSON: {"name": "<name>"}"""
+NOT_THINGS = set(CFG.get('ignore_words', [])) | {'robot', 'gripper', 'arm', 'table', 'basket', 'tray', 'bin', 'area', 'zone', 'box', 'container', 'cable', 'wire', 'cloth'}
+MOVE_MAX_PX = 80           # a thing nobody is handling is the same thing only if it is found about where it was
+NAME_MAX_PER_ROUND = 4
 
 
-def sam3_others(p, rgb, dyn, t_task):
-    """Open list (fixed object types off): the planner model looks at the picture ONCE and names what is on the table
-    besides the known kinds. A name SAM 3 can find in the same picture is added to the list (the task text decides
-    its container, GoalPlanner.bind_new) and is followed by SAM 3 from then on, with a threshold set from the score it
-    got here (a transparent glove scores 0.3-0.6, pliers / scissors / a box cutter 0.8-0.98). A name SAM 3 cannot find
-    is not added: it is reported, never acted on.
-    -> dict(seconds, listed, added={name: container}, unlocated=[name], raw)"""
-    from goal_planner import OTHERS_PROMPT
+def name_thing(p, rgb, d):
+    """-> (name or None (not a thing / a banned word), the model's raw answer). One picture question."""
+    import cv2
+    import numpy as np
     from base import encode_image
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = d['box']
+    whole = np.ascontiguousarray(rgb.copy())
+    q = (int(max(0, x0 - 5)), int(max(0, y0 - 5))), (int(min(w - 1, x1 + 5)), int(min(h - 1, y1 + 5)))
+    cv2.rectangle(whole, q[0], q[1], (0, 0, 0), 4); cv2.rectangle(whole, q[0], q[1], (255, 255, 255), 2)
+    half = max(60.0, 0.9 * max(x1 - x0, y1 - y0))
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    a, b, c, e = int(max(0, cx - half)), int(max(0, cy - half)), int(min(w, cx + half)), int(min(h, cy + half))
+    crop = rgb[b:e, a:c]
+    k = 448 / max(crop.shape[:2])
+    r = p._post(dict(system='', images=[encode_image(whole, size=p.current_size),
+                                        encode_image(crop, size=(max(32, int(crop.shape[1] * k)), max(32, int(crop.shape[0] * k))))],
+                     text=NAME_PROMPT, max_new_tokens=40, temperature=0.0, thinking=False))
+    raw = ' '.join(r.get('text', '').split())[:120]
+    v = p._json(r.get('text', ''))
+    n = str(v.get('name', '')).strip() if isinstance(v, dict) else ''
+    if not n or n.lower() in ('none', 'nothing', 'unknown'):
+        return None, raw
+    n = re.sub(r'^(a|an|the|one)\s+', '', n.lower().replace('_', ' ')).strip(' .')
+    words = re.findall(r'[a-z]+', n)
+    # a container, the table or the robot is not a thing to put away: the HEAD noun decides ("red box" is a box,
+    # a "box cutter" is not)
+    if not words or words[-1] in NOT_THINGS:
+        return None, raw
+    return n, raw
+
+
+def track_things(p, rgb, things, unknown, base, t_task):
+    """things: what the open list holds so far, [dict(name (None: looked at and ignored), c, on, d)], updated in
+    place from this round's unknown instances. New ones are named and added to the planner's list.
+    -> dict(seconds, added={name: container}, ignored=[raw answer], gone=[name]) or None when nothing changed."""
+    from goal_planner import ORDINALS
     t = time.time()
-    r = p._post(dict(system='', images=[encode_image(rgb, size=p.current_size)],
-                     text=OTHERS_PROMPT.format(images='exterior camera', places=' or '.join(f'the {x}' for x in p.places),
-                                               known=', '.join(p.objects) or '(none)'),
-                     max_new_tokens=200, temperature=0.0, thinking=False))
+    cur = p.current[0] if p.current else None
+    pairs = sorted((((th['c'][0] - d['c'][0]) ** 2 + (th['c'][1] - d['c'][1]) ** 2) ** 0.5, k, i)
+                   for k, th in enumerate(things) if th['on'] for i, d in enumerate(unknown))
+    mt, mb = {}, {}
+    for dist, k, i in pairs:               # nearest first: what did not move is matched before what was handled
+        if k in mt or i in mb or (dist > MOVE_MAX_PX and things[k]['name'] != cur):
+            continue
+        mt[k], mb[i] = i, k
+    gone = []
+    for k, th in enumerate(things):
+        if not th['on']:
+            continue
+        if k in mt:
+            th['c'], th['d'] = unknown[mt[k]]['c'], unknown[mt[k]]
+        else:
+            th['on'], th['d'] = False, None
+            if th['name']:
+                gone.append(th['name'])
+    added, ignored, fresh = {}, [], []
+    taken = set(p.objects)
+    for i, d in enumerate(unknown):
+        if i in mb:
+            continue
+        if len(added) + len(ignored) + len(fresh) >= NAME_MAX_PER_ROUND:
+            break
+        n, raw = name_thing(p, rgb, d)
+        if n is None:
+            things.append(dict(name=None, c=d['c'], on=True, d=d)); ignored.append(raw)
+            continue
+        back = next((th for th in things if th['name'] == n and not th['on']), None)
+        if back is not None:               # a thing that was taken for gone is found again
+            back.update(c=d['c'], on=True, d=d); added[n] = p.goal.get(n)
+            continue
+        kind = next((x for x in base if p._same_obj(n, x)), None) or (n if n in taken else None)
+        if kind is not None:               # one more of a kind that is already in the list: "second knife"
+            n = next((f'{o} {kind}' for o in ORDINALS if f'{o} {kind}' not in taken), None)
+            if n is None:
+                things.append(dict(name=None, c=d['c'], on=True, d=d)); ignored.append(raw + ' (too many of this kind)')
+                continue
+        taken.add(n); fresh.append(n)
+        things.append(dict(name=n, c=d['c'], on=True, d=d))
+    if fresh:                              # one reading of the task text for all of them
+        p.bind_new(fresh, t_task, [])
+        added.update({n: p.goal.get(n) for n in fresh})
+    if not (added or ignored or gone):
+        return None
+    return dict(seconds=round(time.time() - t, 1), added=added, ignored=ignored, gone=gone)
+
+
+# A task that names no container is sorted by the scene's standing instruction (config.json 'task'), but only the
+# objects the user's own sentence asks for: "put the scalpel away" used to put everything away. Asked on its own
+# (28 / 28 on 14 phrasings x 2 object lists, qwen3.8:27b); one combined parse prompt mis-sorted the syringe.
+SCOPE_PROMPT = """A user gave a tabletop robot this task: "{task}"
+Objects on the table: {objects}.
+Which of these objects does the task ask the robot to move / put away?
+- The task may name objects, describe them ("the sharp things" = only the objects that are sharp: blades and needles), or exclude some ("everything except ...").
+- A task about the whole table or tidying in general ("clean up", "clear the table") asks for every object.
+- Translate object names in other languages first (手術刀 = scalpel = knife, 針筒 = syringe, 紗布 = gauze, 棉球 = cotton ball, 玻璃瓶 = glass bottle).
+Reply ONLY JSON: {{"task_en": "<the task in English>", "move": [<object names, exactly as listed>]}}"""
+
+
+def task_scope(p, task, names):
+    """-> the names (of `names`) the task text asks to move; all of them when the model's answer cannot be read."""
+    names = list(names)
+    r = p._post(dict(system='', images=[], text=SCOPE_PROMPT.format(task=task, objects=', '.join(names)), max_new_tokens=200,
+                     temperature=0.0, thinking=False))
     d = p._json(r.get('text', ''))
-    names = []
-    for n in p._inv_names(d.get('others') if isinstance(d, dict) else None):
-        if not p._match_obj(n) and not any(p._same_obj(n, x) for x in names):
-            names.append(n)
-    added, unlocated, same = [], [], []
-    if names:
-        from sam3_judge import Sam3Judge
-        known = {x: dyn[x]['prompts'] if x in dyn else (JUDGE['prompts'].get(x) or [x]) for x in p.objects}
-        inst = sam3().detect(rgb, {**known, **{n: [n] for n in names}}, keep_masks=True, exclusive=False)
-        raw = {n: inst[n][0]['score'] if inst[n] else 0.0 for n in names}
-        Sam3Judge._exclusive(inst, first=set(known))
-        for n in names:
-            sc = inst[n][0]['score'] if inst[n] else 0.0
-            if sc >= OPEN_MIN_SCORE:
-                dyn[n] = dict(prompts=[n], threshold=round(max(0.2, 0.6 * sc), 2), first=sc)
-                added.append(n)
-            elif raw[n] >= OPEN_MIN_SCORE:        # another name for something that is already followed
-                same.append(n)
-            else:
-                unlocated.append(n)
-        if added:
-            p.bind_new(added, t_task, [])
-    return dict(seconds=round(time.time() - t, 1), listed=names, added={n: p.goal.get(n) for n in added}, unlocated=unlocated, same=same,
-                scores={n: dyn[n]['first'] for n in added}, raw=' '.join(r.get('text', '').split())[:300])
+    if not isinstance(d, dict) or not isinstance(d.get('move'), list):
+        log(f"[scope] unreadable answer, everything is in scope: {' '.join(r.get('text', '').split())[:160]}")
+        return set(names)
+    said = {str(x).strip().lower() for x in d['move']}
+    scope = {n for n in names if n.lower() in said}
+    log(f'[scope] "{task}" -> {sorted(scope)} of {names}')
+    return scope
+
+
+def roi_inside(shape, roi):
+    """The bool picture that goes with apply_roi(img, roi): True inside the polygon, cut the same way."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    h, w = shape[:2]
+    if not roi or len(roi) < 3:
+        return np.ones((h, w), bool)
+    pts = [(x * w, y * h) for x, y in roi]
+    mask = Image.new('L', (w, h), 0)
+    ImageDraw.Draw(mask).polygon(pts, fill=255)
+    m = np.asarray(mask) > 0
+    x0, x1 = max(0, int(min(q[0] for q in pts)) - 4), min(w, int(max(q[0] for q in pts)) + 5)
+    y0, y1 = max(0, int(min(q[1] for q in pts)) - 4), min(h, int(max(q[1] for q in pts)) + 5)
+    return m[y0:y1, x0:x1] if x1 - x0 > 16 and y1 - y0 > 16 else m
+
+
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 ARM = CFG['arm']
 
@@ -757,10 +869,10 @@ class Agent:
                     except Exception:                                    # noqa: BLE001
                         pass
         use_sam3 = JUDGE['mode'] == 'sam3'
-        # fixed object types off in SAM 3 mode: the planner model is shown the picture only to NAME what else is there
-        # (first round and before saying done, sam3_others); where things are is still SAM 3's answer every round
+        # fixed object types off in SAM 3 mode: SAM 3 also finds whatever else is on the table (track_things); the
+        # planner model only names a new thing from a close-up
         open_list = use_sam3 and not o.get('fixed_objects', True)
-        dyn, self.unlocated = {}, []
+        things, base = [], list(objects)
         p = self.planner = GoalPlanner(task=task, url=vlm['url'], backend=vlm['backend'], model=vlm['model'], objects=list(objects),
                                        places=tuple(CFG['places']), views='ext', top_view=False, order='llm', parse='quote',
                                        dynamic=not o.get('fixed_objects', True) and not use_sam3, others_add_known=False, skill_stats=True,
@@ -797,9 +909,16 @@ class Agent:
             if defaulted:
                 p.task = CFG['task']          # things found later are sorted by the same instruction
                 p.parse_task()
+                scope = task_scope(p, task, p.objects)       # ... but only what the user's sentence asks for
+                for x in p.objects:
+                    if x not in scope:
+                        p.goal[x] = 'any'
+                p.task = task                 # a thing found later is first read against the user's own sentence
             forbidden = {x for c in p.constraints if c['type'] == 'forbid' for x in c.get('objects', [])}
-            if not any(p.goal.get(x) in CFG['places'] and x not in forbidden for x in p.objects):
-                raise RuntimeError('看不出這個任務要把東西放到哪裡，請寫明容器（' + ' / '.join(CFG['places']) + '）')
+            # open list: the task may be about a thing that is not in the list ("put the scissors in the blue basket")
+            if not open_list and not any(p.goal.get(x) in CFG['places'] and x not in forbidden for x in p.objects):
+                raise RuntimeError('這個任務裡沒有物件清單內的東西可以搬。要搬清單外的東西，請在設定關掉「固定物件類型」；'
+                                   '或寫明容器（' + ' / '.join(CFG['places']) + '）')
             with self.lock:
                 self.understanding = dict(goal={x: p.goal.get(x) for x in p.objects}, defaulted=defaulted,
                                           skipped=[x for x in p.objects if p.goal.get(x) not in CFG['places'] or x in forbidden])
@@ -831,29 +950,33 @@ class Agent:
                 t = time.time()
                 before = set(p.objects)
                 det = sam = oth = None
-
-                def look():
-                    # on the table = SAM 3 found the kind; not found = taken to be at its goal (as absent_is_done does
-                    # for the VLM's answer), or 'other' for a kind the task sends nowhere
-                    on, scores, pic, sam_s = sam3_look(seen, list(p.objects), dyn)
-                    (self.run_dir / f'judge_{k:03d}_sam3.jpg').write_bytes(pic)
-                    return ({x: 'table' if on[x] else (p.goal[x] if p.goal.get(x) in CFG['places'] else 'other') for x in p.objects},
-                            dict(seconds=sam_s, scores=scores, on=on))
                 if use_sam3:
-                    if open_list and k == 1:              # what else is on the table (one picture question)
-                        oth = sam3_others(p, seen, dyn, time.time() - self.t0)
-                    det, sam = look()
+                    # on the table = SAM 3 found it; not found = taken to be at its goal (as absent_is_done does for
+                    # the VLM's answer), or 'other' for something the task sends nowhere
+                    inst, on, unknown, sam_s = sam3_look(seen, base, generic=open_list, inside=roi_inside(img['third'].shape, view['roi']))
+                    if open_list:
+                        oth = track_things(p, seen, things, unknown, base, time.time() - self.t0)
+                        # a new thing the user's sentence gives no place: the scene's standing instruction decides,
+                        # if the sentence asks for the thing at all
+                        new = [x for x in (oth or {}).get('added', {}) if p.goal.get(x) not in CFG['places']]
+                        asked = [x for x in new if x in task_scope(p, task, new)] if new else []
+                        if asked:
+                            p.task = CFG['task']
+                            try:
+                                g = p._parse()[0]
+                            finally:
+                                p.task = task
+                            for x in asked:
+                                if g.get(x) in CFG['places']:
+                                    p.goal[x] = oth['added'][x] = g[x]
+                    held = {th['name']: th for th in things if th['name']}
+                    here = {x: (held[x]['on'] if x in held else on.get(x, False)) for x in p.objects}
+                    det = {x: 'table' if here[x] else (p.goal[x] if p.goal.get(x) in CFG['places'] else 'other') for x in p.objects}
+                    (self.run_dir / f'judge_{k:03d}_sam3.jpg').write_bytes(sam3_picture(seen, inst, on, [(th['name'] or 'ignored', th['d']) for th in things if th['on'] and th['d'] is not None]))
+                    scores = {x: (inst[x][0]['score'] if inst.get(x) else 0.0) for x in base}
+                    scores.update({x: (th['d']['score'] if th['on'] and th['d'] is not None else 0.0) for x, th in held.items()})
+                    sam = dict(seconds=sam_s, scores=scores, on=here)
                 ps = p.plan(seen, img['wrist'], k, time.time() - self.t0, self.command, det_state=det, det_fresh=set(det) if det else None)
-                if open_list and ps.action == 'DONE' and oth is None:
-                    # before saying done: look once more for things outside the list (something may have been hidden
-                    # or put on the table meanwhile); anything new is judged and planned in this same round
-                    oth = sam3_others(p, seen, dyn, time.time() - self.t0)
-                    if oth['added']:
-                        det, s2 = look()
-                        sam = dict(s2, seconds=round(sam['seconds'] + s2['seconds'], 2))
-                        ps = p.plan(seen, img['wrist'], k, time.time() - self.t0, self.command, det_state=det, det_fresh=set(det))
-                if oth:
-                    self.unlocated = sorted(set(self.unlocated) | set(oth['unlocated']))
                 j = dict(n=k, t=round(time.time() - self.t0, 1), raw=(f"SAM 3 ({sam['seconds']} s): " + ', '.join(f"{x} {sam['scores'][x]:.2f}{' ✓' if sam['on'][x] else ''}" for x in sam['on'])) if sam else ' '.join(ps.raw.split()), notes=ps.reasoning, action=ps.action, sam3=sam, others=oth,
                          where={x: p.confirmed.get(x, '?') for x in p.objects}, goal=dict(p.goal), seconds=round(time.time() - t, 1))
                 j['added'] = {x: p.goal.get(x) for x in p.objects if x not in before}
@@ -952,8 +1075,6 @@ class Agent:
                'max_attempts': f"停止：已達嘗試次數上限 {o['max_attempts']}"}.get(result, result)
         if self.given_up:
             msg += f"；放棄的種類：{', '.join(self.given_up)}"
-        if getattr(self, 'unlocated', None):
-            msg += f"；清單外、Qwen 看到但 SAM 3 找不到所以沒處理：{', '.join(self.unlocated)}"
         if result != 'done' and left:
             msg += f"；仍在桌上：{', '.join(left)}"
         with self.lock:
