@@ -11,3 +11,8 @@ experiments_dry.json
 view.json
 experiments_summary.json
 experiments_summary_dry.json
+# SAM 3 variant
+weights/
+eval_sam3/
+backup_*/
+dry*.log

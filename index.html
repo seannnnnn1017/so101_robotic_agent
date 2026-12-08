@@ -123,6 +123,7 @@
   .composer { border-top: 1px solid var(--line); padding: 12px 18px 14px; }
   .cbox { display: flex; gap: 10px; align-items: flex-end; border: 1px solid var(--line); border-radius: 14px; padding: 8px 8px 8px 14px; background: var(--raise); } .cbox:focus-within { border-color: var(--accent); }
   .cbox textarea { border: none; background: none; padding: 7px 0; resize: none; min-height: 24px; max-height: 120px; }
+  .mic { flex: none; position: relative; width: 38px; height: 38px; border-radius: 11px; border: none; background: transparent; color: var(--sub); cursor: pointer; display: grid; place-items: center; transition: background .15s, color .15s; } .mic svg { width: 19px; height: 19px; display: block; } .mic:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); } .mic:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; } .mic.off { opacity: .4; } .mic.on { background: var(--bad); color: #fff; } .mic.on::after { content: ''; position: absolute; inset: 0; border-radius: inherit; border: 2px solid var(--bad); animation: micring 1.3s ease-out infinite; pointer-events: none; } @keyframes micring { from { transform: scale(1); opacity: .7; } to { transform: scale(1.55); opacity: 0; } } @media (prefers-reduced-motion: reduce) { .mic.on::after { animation: none; } }
   .send { flex: none; width: 38px; height: 38px; border-radius: 11px; border: none; background: var(--accent); color: var(--accent-ink); font-size: 17px; font-weight: 700; cursor: pointer; } .send:disabled { opacity: .35; cursor: not-allowed; } .send.stop { background: var(--bad); color: #fff; font-size: 12px; }
   .copts { display: flex; gap: 16px; align-items: center; margin-top: 8px; font-size: 12.5px; color: var(--sub); flex-wrap: wrap; }
   .tg { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; user-select: none; } .tg input { display: none; } .tg b { color: var(--ink); font-weight: 650; }
@@ -228,12 +229,15 @@
       <div class="composer">
         <div class="cbox">
           <textarea id="task" rows="1" placeholder="告訴 agent 要做什麼…"></textarea>
+          <button class="mic" id="bMic" type="button" title="語音輸入" aria-label="語音輸入"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/><path d="M8.5 21h7"/></svg></button>
           <button class="send" id="bSend" title="開始任務（Enter）">↑</button>
         </div>
         <div class="copts">
           <label class="tg" title="開：每個動作直接執行，不再問你。關：每個動作先在對話裡等你按「執行」。"><input type="checkbox" id="yolo"><span class="sl"></span><b>YOLO 模式</b><span id="yoloHint">關：每個動作先問我</span></label>
           <span id="vlm"></span>
+          <label class="hint" style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;white-space:nowrap">語音 <select id="micLang" style="font:inherit;padding:1px 4px;width:auto"><option value="cmn-Hant-TW">中文</option><option value="en-US">English</option></select></label>
         </div>
+        <div class="hint" id="micHint" style="margin-top:4px;display:none"></div>
       </div>
     </div>
 
@@ -495,6 +499,33 @@ function send() {
   if (t && !$('bSend').disabled) post('/api/run', {task: t, objects: cfg.objects.map(o => o.name), opts: {...opts(), step_mode: !$('yolo').checked, fixed_objects: $('fixed').checked, vlm_model: $('vlmSel').value}});
 }
 $('bSend').onclick = send;
+// ---- voice input: the browser's speech recognition writes into the task box; nothing is sent until Enter / ↑ is
+// pressed (a misheard sentence must not move the arm). Browsers give the microphone only to https or localhost pages.
+(() => {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition, b = $('bMic'), hint = $('micHint');
+  const say = t => { hint.textContent = t; hint.style.display = t ? '' : 'none'; };
+  $('micLang').value = localStorage.micLang || 'cmn-Hant-TW';
+  $('micLang').onchange = () => localStorage.micLang = $('micLang').value;
+  if (!SR || !window.isSecureContext) {
+    b.onclick = () => say(!window.isSecureContext
+      ? '瀏覽器只讓 https 或 localhost 的頁面用麥克風。請改開 https 的網址' + (cfg.https_url ? '：' + cfg.https_url : '（見 README「語音輸入」）') + '。'
+      : '這個瀏覽器沒有語音辨識（Chrome、Edge、Safari 有，Firefox 沒有）。');
+    b.classList.add('off');
+    return;
+  }
+  let rec = null, base = '';
+  b.onclick = () => {
+    if (rec) return rec.stop();
+    if ($('task').disabled) return say('輸入框現在是鎖住的（手臂還沒連線，或任務進行中），連線／結束後才能語音輸入。');
+    rec = new SR(); rec.lang = $('micLang').value; rec.interimResults = true; rec.continuous = false;
+    base = $('task').value.trim(); if (base === cfg.task) base = '';          // the default sentence is replaced, typed words are kept
+    rec.onstart = () => { b.classList.add('on'); b.title = '停止聽取'; say('聽取中… 說完會自動停，或再按一次麥克風。辨識完請確認文字再按 Enter。'); };
+    rec.onresult = e => { $('task').value = (base ? base + ' ' : '') + [...e.results].map(r => r[0].transcript).join(''); $('task').dispatchEvent(new Event('input')); };
+    rec.onerror = e => say({'not-allowed': '麥克風被瀏覽器擋住了：請在網址列允許這個網站使用麥克風。', 'no-speech': '沒有聽到聲音。', 'network': '語音辨識連不上網路（Chrome 的辨識在 Google 的伺服器上做）。', 'audio-capture': '找不到麥克風。'}[e.error] || '語音辨識錯誤：' + e.error);
+    rec.onend = () => { b.classList.remove('on'); b.title = '語音輸入'; rec = null; if (hint.textContent.startsWith('聽取中')) say(''); $('task').focus(); };
+    rec.start();
+  };
+})();
 const sendFree = () => { const t = $('free').value.trim(); if (t && !$('bFree').disabled) { localStorage.free = t; post('/api/manual', {sentence: t, opts: opts()}); } };
 $('bFree').onclick = sendFree;
 $('free').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendFree(); } });
@@ -560,6 +591,8 @@ $('bSetClose').onclick = () => $('settings').close();
 $('settings').addEventListener('click', e => { if (e.target === $('settings')) $('settings').close(); });
 const fixedHint = () => $('fixedHint').textContent = $('fixed').checked
   ? '開：只處理下面清單裡的種類，其他東西一律忽略。判斷最穩、每輪最快。'
+  : cfg.judge === 'sam3'
+  ? '關：下面的清單只是起始清單。第一輪和準備宣告完成前，Qwen 會看一次圖、列出清單外的東西；SAM 3 找得到的會加進來（由任務文字決定放哪個盒子），之後每輪由 SAM 3 追蹤。SAM 3 找不到的不會處理，只會在結果裡列出來。pi0.5 沒學過那些句子，不一定夾得起來。那兩輪各多約 5–10 秒，其他輪和固定時一樣快。'
   : '關：下面的清單只是起始清單，每次判斷都會多問「桌上還有什麼」；清單外的東西會加進來，由任務文字決定放哪個盒子。pi0.5 沒學過那些句子，不一定夾得起來；每輪判斷約 12 秒（固定時約 3 秒）。盒子、桌面、手臂這類名稱不會被加進來。';
 $('fixed').onchange = () => { localStorage.fixed = $('fixed').checked ? '' : 'off'; fixedHint(); };
 document.querySelectorAll('#settings input[type=number]').forEach(i => i.onchange = () => localStorage['o_' + i.id] = i.value);
@@ -597,6 +630,7 @@ function chatHTML(a, tp, canAct) {
     if (off.length && on.length) say += `；${off.map(esc).join('、')}已不在桌上`;
     const add = Object.entries(x.added || {});
     if (add.length) say = `發現清單外的東西：${add.map(([k, v]) => `<b>${esc(k)}</b> → ${esc(v === 'any' || !v ? '不處理' : v)}`).join('、')}。` + say;
+    if (x.others && (x.others.unlocated || []).length) say += `<span class="hint">（Qwen 還看到 ${x.others.unlocated.map(esc).join('、')}，但 SAM 3 找不到，不處理）</span>`;
     if ((x.dropped || []).length) say += `<span class="hint">（${x.dropped.map(esc).join('、')}連續幾次沒看到，從清單移除）</span>`;
     say += '。';
     let tool = '';
@@ -611,10 +645,10 @@ function chatHTML(a, tp, canAct) {
       else if (x.result) r = `<div class="r">${esc(x.result)}</div>`;
       tool = `<div class="tool ${st}"><div class="t"><span class="ic">▶</span><div><div class="nm">pi0.5</div><div class="sen">${esc(x.sentence)}</div></div></div>${r}</div>`;
     } else if (x.action !== 'DONE' && x.result) tool = `<div class="tool"><div class="r">${esc(x.result)}</div></div>`;
-    parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="meta">第 ${x.n} 次判斷 · ${x.t} 秒 · Qwen ${x.seconds} 秒</div>
-      <div class="look"><img src="/runs/${a.run}/judge_${String(x.n).padStart(3, '0')}_third.jpg" alt="">
+    parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="meta">第 ${x.n} 次判斷 · ${x.t} 秒 · ${x.sam3 ? `SAM 3 ${x.sam3.seconds} 秒 + Qwen（${x.others ? `看圖找清單外的東西 ${x.others.seconds} 秒，其餘只讀文字` : '只讀文字'}）共 ${x.seconds} 秒` : `Qwen ${x.seconds} 秒`}</div>
+      <div class="look"><img src="/runs/${a.run}/judge_${String(x.n).padStart(3, '0')}_${x.sam3 ? 'sam3' : 'third'}.jpg" alt="">
       <div style="flex:1;min-width:0"><div class="say">${say}</div>${tool}
-      <details class="raw" data-n="${x.n}"><summary>Qwen 的原始回答</summary><pre>${esc(x.raw)}\n${esc(x.notes)}</pre></details></div></div></div></div>`);
+      <details class="raw" data-n="${x.n}"><summary>${x.sam3 ? 'SAM 3 的分數與規劃紀錄' : 'Qwen 的原始回答'}</summary><pre>${esc(x.raw)}\n${esc(x.notes)}</pre></details></div></div></div></div>`);
   });
   if (tp === 'judging' && u) parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="say" style="padding-top:4px"><span class="dots"><i></i><i></i><i></i></span> 正在看桌面…</div></div></div>`);
   if (a.result) parts.push(`<div class="m"><div class="av">A</div><div class="body"><div class="final ${a.result.ok ? 'ok' : a.result.error ? 'bad' : 'warn'}">${esc(a.result.message)}</div></div></div>`);

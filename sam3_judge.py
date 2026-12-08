@@ -1,0 +1,120 @@
+"""SAM 3 as the table judge: which of the known kinds of object are on the table in the side-camera picture.
+
+Replaces the VLM's picture question (GoalPlanner.estimate). The planner model then only reads the task text and chooses
+the next command from the state this module gives it (GoalPlanner.plan(det_state=...), state_source='detector').
+
+  j = Sam3Judge()                                   # loads ./weights/sam3 (transformers Sam3Model, bfloat16, cuda)
+  inst = j.detect(rgb, {'knife': ['knife', 'scalpel'], ...})      # {name: [dict(score, box, area, prompt), ...]}
+  state = j.table_state(inst)                       # {name: True / False}: on the table or not
+
+One pass of the image encoder per picture, then one decoder pass per prompt (text features cached).
+"""
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+WEIGHTS = HERE / 'weights' / 'sam3'
+# prompts per kind (the first one that finds something above the threshold answers; all are scored)
+PROMPTS = {'knife': ['scalpel', 'knife'], 'syringe': ['syringe'], 'glass bottle': ['glass bottle'], 'gauze': ['gauze'],
+           'cotton ball': ['cotton ball']}
+THRESHOLD = 0.5           # an instance counts when its score is at least this (per kind: THRESHOLDS)
+THRESHOLDS = {}
+EXCLUSIVE_MIN, EXCLUSIVE_IOU = 0.2, 0.6     # see Sam3Judge._exclusive
+RAW_THRESHOLD = 0.05      # everything above this is returned, so thresholds can be studied afterwards
+
+
+class Sam3Judge:
+    def __init__(self, weights=WEIGHTS, device='cuda'):
+        import torch
+        from transformers import Sam3Model, Sam3Processor
+        self.torch, self.device = torch, device
+        t = time.time()
+        self.proc = Sam3Processor.from_pretrained(str(weights))
+        self.m = Sam3Model.from_pretrained(str(weights), torch_dtype=torch.bfloat16).to(device).eval()
+        self.load_s = time.time() - t
+        self.text = {}
+        self.lock = threading.Lock()
+
+    def detect(self, rgb, prompts, keep_masks=False, exclusive=True, first=()):
+        """rgb: HxWx3 uint8. prompts: {name: [phrase, ...]}. -> {name: [instance, ...]} best score first; an instance is
+        dict(score, box=[x0, y0, x1, y1], area=pixels, prompt, mask (only with keep_masks))."""
+        torch = self.torch
+        out = {}
+        with self.lock, torch.no_grad():
+            pix = self.proc(images=rgb, return_tensors='pt')
+            ve = self.m.get_vision_features(pixel_values=pix['pixel_values'].to(self.device, torch.bfloat16))
+            for name, phrases in prompts.items():
+                found = []
+                for p in phrases:
+                    if p not in self.text:
+                        t = self.proc(text=p, return_tensors='pt')
+                        self.text[p] = (t['input_ids'].to(self.device), t['attention_mask'].to(self.device))
+                    ids, am = self.text[p]
+                    o = self.m(vision_embeds=ve, input_ids=ids, attention_mask=am)
+                    r = self.proc.post_process_instance_segmentation(o, threshold=RAW_THRESHOLD, mask_threshold=0.5,
+                                                                     target_sizes=[rgb.shape[:2]])[0]
+                    for i in range(len(r['scores'])):
+                        m = r['masks'][i].cpu().numpy() > 0
+                        d = dict(score=round(float(r['scores'][i]), 4), box=[round(float(x), 1) for x in r['boxes'][i].float().cpu()],
+                                 area=int(m.sum()), prompt=p)
+                        d['mask'] = m
+                        found.append(d)
+                    del o
+                out[name] = sorted(found, key=lambda d: -d['score'])
+            del ve
+        if self.device == 'cuda':
+            torch.cuda.empty_cache()
+        if exclusive:
+            self._exclusive(out, first)
+        if not keep_masks:
+            for v in out.values():
+                for d in v:
+                    d.pop('mask', None)
+        return out
+
+    @staticmethod
+    def _exclusive(out, first=()):
+        """One thing is one kind: an instance whose mask is (nearly) the mask of a better-scoring instance of ANOTHER
+        kind is dropped (a syringe also answers 'dropper bottle' with 0.6, a box cutter 'silver knife'). Kinds in
+        `first` (the ones with prompts chosen in config.json) are never dropped in favour of the others (names that
+        came from the planner model during a task): 'scissors' may not take the scalpel away from 'knife'."""
+        flat = sorted(((d['score'], name, d) for name, v in out.items() for d in v if d['score'] >= EXCLUSIVE_MIN), key=lambda x: (x[1] not in first, -x[0]))
+        drop = set()
+        for i, (sc, name, d) in enumerate(flat):
+            for sc2, name2, d2 in flat[:i]:
+                if name2 != name and id(d2) not in drop:
+                    inter = int((d['mask'] & d2['mask']).sum())
+                    if inter >= EXCLUSIVE_IOU * (d['area'] + d2['area'] - inter):
+                        drop.add(id(d)); d['same_as'] = name2
+                        break
+        for name in out:
+            out[name] = [d for d in out[name] if id(d) not in drop]
+
+    @staticmethod
+    def table_state(inst, threshold=None, thresholds=None):
+        th = thresholds if thresholds is not None else THRESHOLDS
+        t0 = THRESHOLD if threshold is None else threshold
+        return {name: bool(v) and v[0]['score'] >= th.get(name, t0) for name, v in inst.items()}
+
+
+def overlay(rgb, inst, state, threshold=None, thresholds=None):
+    """The picture with the mask / box of every instance that counted (for the page and the run folder); a kind that
+    did not count gets a thin grey box around its best candidate. -> RGB uint8."""
+    import cv2
+    th = thresholds if thresholds is not None else THRESHOLDS
+    t0 = THRESHOLD if threshold is None else threshold
+    img = np.ascontiguousarray(rgb.copy())
+    colors = [(230, 60, 60), (60, 120, 240), (240, 170, 30), (160, 60, 220), (40, 190, 120), (240, 90, 180), (120, 120, 120)]
+    grey = (150, 150, 150)
+    for k, (name, v) in enumerate(inst.items()):
+        c, on = colors[k % len(colors)], state.get(name)
+        for d in ([x for x in v if x['score'] >= th.get(name, t0)] if on else v[:1]):
+            if d.get('mask') is not None and on:
+                img[d['mask']] = (0.55 * img[d['mask']] + 0.45 * np.array(c)).astype(np.uint8)
+            x0, y0, x1, y1 = [int(x) for x in d['box']]
+            cv2.rectangle(img, (x0, y0), (x1, y1), c if on else grey, 2 if on else 1)
+            cv2.putText(img, f"{name} {d['score']:.2f}", (x0, max(12, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, c if on else grey, 1, cv2.LINE_AA)
+    return img

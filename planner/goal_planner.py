@@ -65,6 +65,7 @@ Robot: single arm on a table. Places available: {places}. Objects on the table: 
 TASK: "{task}"
 
 Return ONLY JSON with:
+  "task_en": "<the TASK written in English>"   (write this key first)
   "goal": {{<object>: <place or "any">}}   where each object must END UP according to the task ("any" if the task does not care)
   "constraints": list of
       {{"type": "before", "first": [objects], "then": [objects], "quote": "<words>"}}  -- the task says the first group must be finished before the second group is moved
@@ -435,11 +436,15 @@ class GoalPlanner(PlannerBase):
             if self.parse == 'quote':        # evidence check (pure code): the quoted words must be words of the task
                 # a task in another script (Chinese "不要碰玻璃瓶") has no such words: there the quote, without spaces and
                 # punctuation, must be a piece of the task text
-                tw = set(re.findall(r'[a-z0-9]+', self.task.lower()))
+                # The model first restates the task in English ("task_en"; Qwen3.5-9B sorts "尖銳的物品" wrongly without
+                # it: Chinese tasks 24/30 -> 30/30) and may quote from that restatement. A quote with "..." in it
+                # ("先...然後才") is checked piece by piece.
+                tw = set(re.findall(r'[a-z0-9]+', (self.task + ' ' + str(d.get('task_en', ''))).lower()))
                 flat = lambda t: re.sub(r'[\W_]+', '', str(t).lower())
+                parts = lambda t: [x for x in map(flat, re.split(r'\.{2,}|…', str(t))) if x]
                 cons = [{k: v for k, v in c.items() if k != 'quote'} for c in cons
                         if ((qw := re.findall(r'[a-z0-9]+', str(c.get('quote', '')).lower())) and all(w in tw for w in qw))
-                        or (flat(c.get('quote', '')) and flat(c.get('quote', '')) in flat(self.task))]
+                        or (parts(c.get('quote', '')) and all(x in flat(self.task) for x in parts(c.get('quote', ''))))]
             for c in cons:
                 for k in ('first', 'then', 'objects'):
                     if k in c:

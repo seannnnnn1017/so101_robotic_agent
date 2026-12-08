@@ -1,3 +1,47 @@
+# so101_robotic_agent_sam3：SAM 3 看桌面、Qwen 只讀文字做規劃（實驗版）
+
+這個資料夾是 `~/Desktop/so101_robotic_agent`（2026-12-08 的版本）的副本，只改了「誰看桌面」這一步：
+
+| | 原版 | 這一版 |
+|---|---|---|
+| 看桌面（哪些物件還在桌上） | Qwen 看側面相機的圖 | SAM 3 用文字提示找每一種物件（`sam3_judge.py`） |
+| 理解任務、選下一個動作 | Qwen | Qwen，只讀文字，拿不到圖 |
+
+規則：SAM 3 找到（分數 ≥ 門檻）＝還在桌上；沒找到＝視為已放好。提示詞和門檻在 `config.json` 的 `judge`：
+
+    "judge": {"mode": "sam3", "prompts": {"knife": ["silver knife"], ...}, "threshold": 0.5, "thresholds": {"knife": 0.2, ...}}
+
+`mode` 改成 `vlm`（或啟動時 `JUDGE=vlm ./start.sh`）就回到原版的行為。SAM 3 不認得 "scalpel"、"gauze"、"glass bottle"
+這幾個詞（分數是 0），所以提示詞是外觀的說法（silver knife / white cloth / dropper bottle），換物件時要重新挑。
+
+- 網頁 port 是 **8771**（原版 8770），不動手臂的測試：`DRY_RUN=1 UI_PORT=8772 ./start.sh`。
+- 手臂同時只能給一個程式用：要在真實手臂上試這一版，先在原版頁面「結束連線」。
+- **固定物件類型關掉時**（2026-12-08 加）：第一輪、以及準備宣告完成之前，Qwen 會看一次圖，只回答「清單以外還有什麼」。
+  SAM 3 在同一張圖用那個名稱找得到（分數 ≥ 0.25）的東西會加進清單，容器由任務文字決定，之後每輪由 SAM 3 追蹤
+  （門檻是加入時分數的 0.6 倍，最低 0.2）。SAM 3 找不到的不會處理，只在結果訊息裡列出來。其他輪 Qwen 仍然不看圖。
+  一塊遮罩只算給一種物件，設定檔裡有提示詞的五種優先（「剪刀」不能把手術刀搶走）。
+  還沒驗證的部分：「宣告完成前再看一次」那條路只看過程式，DRY_RUN 的靜態圖走不到；也還沒在真實手臂上試。
+- **語音輸入**：輸入框旁的 🎤，用瀏覽器的語音辨識（Chrome／Edge／Safari；Chrome 的辨識在 Google 的伺服器上做，需要網路），
+  辨識結果只會填進輸入框，要自己按 Enter 才會送出。瀏覽器只讓 https 或 localhost 的頁面用麥克風，所以要先開一次轉送：
+
+      sudo tailscale serve --bg --https=8443 http://127.0.0.1:8771      # 之後開機會自動恢復；取消：sudo tailscale serve reset
+
+  然後用 `https://miislab.tail1a9a98.ts.net:8443/` 開頁面（port 在 config.json 的 `https_port`）。只有 tailnet 裡的裝置連得到，和原本一樣。
+- 每次判斷的圖存成 `runs/<時間>/judge_NNN_sam3.jpg`（有遮罩和分數），頁面上顯示的就是這張。
+- 和原版另一個不同：動作剛結束的瞬間按「停止」，原版會乾等 60 秒後報「手臂沒有回到起始姿勢」（停止鍵和主流程都沒送回原位指令）；這一版補上了。
+- 權重：`weights/sam3/`（facebook/sam3，gated；Thor 的 HF 帳號沒有授權，是從 Sean 的桌機複製過來的）。
+
+離線評估（原版 2026-12-04 那批 130 張標註圖 ＋ 28 張雜物圖）：
+
+    ~/pi05_inference/venv/bin/python eval_sam3.py          # 寫到 eval_sam3/*.json（所有分數都留著）
+    python3 score_sam3.py eval_sam3 ~/Desktop/so101_robotic_agent/runs/_vlm_accuracy_20261204 \
+        --prompts "knife=silver knife,syringe=syringe,glass bottle=dropper bottle,gauze=white cloth,cotton ball=cotton ball" \
+        --thresholds "knife=0.2,glass bottle=0.4,gauze=0.45"
+
+結果見 `docs/SAM3_EVAL.md`。以下是原版的說明（port 請自行換成 8771）。
+
+---
+
 # so101_robotic_agent：harness ＋ pi0.5 直接控制真實 SO-101
 
 在 Thor 上跑。規劃層是 `robotic agent` 專案的 harness v5（`planner/goal_planner.py`，固定物件清單、只看桌面），

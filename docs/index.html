@@ -126,14 +126,14 @@
         <text x="640" y="408" text-anchor="end" class="l">靜止時的側面影像；夾爪、shoulder_pan</text>
       </svg>
     </div>
-    <figcaption><b>圖 1　系統架構。</b>Harness（綠）位於中央，分成三個功能：A 把任務文字解析成「每種物件要去哪個容器」，B 維護桌面的世界狀態並決定下一個目標，C 在 pi0.5 執行時監看並判定結束。實線是每一輪都會發生的資料流；虛線是 harness 從手臂取得的觀測，其中側面影像只在手臂靜止於起始姿勢時取用，夾爪與 shoulder_pan 角度則在執行期間持續讀取。Qwen（紫）只看側面影像、只回答文字；pi0.5（橘）同時看側面與腕部影像，但只接收一句指令，不知道整體任務。兩個模型互不通訊，所有協調都經過 harness。</figcaption>
+    <figcaption><b>圖 1　系統架構。</b>Harness（綠）位於中央，分成三個功能：A 把任務文字解析成「每種物件要去哪個容器」，B 維護桌面的世界狀態並決定下一個目標，C 在 pi0.5 執行時監看並判定結束。實線是每一輪都會發生的資料流；虛線是 harness 從手臂取得的觀測，其中側面影像只在手臂靜止時取用（起始姿勢；開啟拍照姿勢時則在拍照姿勢，見第 3 節），夾爪與 shoulder_pan 角度則在執行期間持續讀取。Qwen（紫）只看側面影像，而且可以限定在設定的範圍內，只回答文字；pi0.5（橘）同時看側面與腕部影像，但只接收一句指令，不知道整體任務。兩個模型互不通訊，所有協調都經過 harness。</figcaption>
   </figure>
 
   <div class="cap-top"><b>表 1　各模組的輸入、輸出與更新頻率。</b>三個模組處理的時間尺度相差兩個數量級，這是把它們分開的主要理由。</div>
   <div class="tw"><table>
     <thead><tr><th>模組</th><th>看到什麼</th><th>輸出什麼</th><th>多久一次</th><th>不知道什麼</th></tr></thead>
     <tbody>
-      <tr><td>規劃模型 Qwen</td><td>一張側面影像＋物件清單＋任務文字</td><td>每種物件的位置；下一個要處理的物件</td><td>每輪一次，2–10 秒</td><td>手臂怎麼動；容器裡面有什麼</td></tr>
+      <tr><td>規劃模型 Qwen</td><td>一張側面影像（只留設定的範圍）＋物件清單＋任務文字</td><td>每種物件的位置；下一個要處理的物件</td><td>每輪一次，2–10 秒</td><td>手臂怎麼動；容器裡面有什麼</td></tr>
       <tr><td>Harness</td><td>Qwen 的回答；夾爪與 shoulder_pan 角度；policy 的執行狀態</td><td>一句指令；開始、重置；完成或停止</td><td>監看時每 0.05 秒</td><td>影像內容（完全依賴 Qwen）</td></tr>
       <tr><td>pi0.5 policy</td><td>側面＋腕部影像、6 個關節角度、一句指令</td><td>6 個關節的目標角度</td><td>10 Hz</td><td>整體任務；桌上還剩什麼；何時算做完</td></tr>
     </tbody>
@@ -160,9 +160,9 @@
 
           <rect x="175" y="105" width="130" height="96" rx="7" fill="#eeeafa" stroke="#6246b8" stroke-width="1.5"/>
           <text x="240" y="130" text-anchor="middle" class="t">② 看桌面</text>
-          <text x="240" y="152" text-anchor="middle" class="s">Qwen＋側面影像</text>
-          <text x="240" y="169" text-anchor="middle" class="s">每種物件</text>
-          <text x="240" y="186" text-anchor="middle" class="s">還在不在桌上</text>
+          <text x="240" y="152" text-anchor="middle" class="s">（可先到拍照姿勢）</text>
+          <text x="240" y="169" text-anchor="middle" class="s">Qwen 看範圍內影像</text>
+          <text x="240" y="186" text-anchor="middle" class="s">每種物件在不在桌上</text>
 
           <rect x="330" y="105" width="130" height="96" rx="7" fill="#e4f3f0" stroke="#0f766e" stroke-width="1.5"/>
           <text x="395" y="130" text-anchor="middle" class="t">③ 選下一個</text>
@@ -186,7 +186,7 @@
           <text x="860" y="130" text-anchor="middle" class="t">⑥ 回原位</text>
           <text x="860" y="152" text-anchor="middle" class="s">/reset，1.5 秒</text>
           <text x="860" y="169" text-anchor="middle" class="s">靜置 0.8 秒</text>
-          <text x="860" y="186" text-anchor="middle" class="s">手臂離開畫面</text>
+          <text x="860" y="186" text-anchor="middle" class="s">pi0.5 的起點</text>
         </g>
         <g stroke="#1c1f1e" stroke-width="1.4">
           <line x1="150" y1="153" x2="173" y2="153" marker-end="url(#a)"/>
@@ -199,7 +199,7 @@
         <text x="550" y="266" text-anchor="middle" class="l">每一輪處理一個物件；回到 ② 重新看桌面</text>
       </svg>
     </div>
-    <figcaption><b>圖 2　控制迴圈。</b>方塊顏色表示該步驟由誰負責（同圖 1）。① 只在任務開始時執行一次：Qwen 讀任務文字，為清單中每種物件指定目的容器；任務若沒有提到容器（例如「clean up the table」），harness 改用場景的預設指示重新解析。② 到 ⑥ 反覆執行。④ 送出的句子固定為 <code>Pick up the ＜物件＞ and place it in the ＜容器＞</code>，與訓練資料的句型一致。⑥ 讓手臂回到起始姿勢，原因是 ② 的判斷需要一張沒有被手臂遮住的桌面影像。迴圈在 ② 判定桌上已無清單內物件時結束；其他停止條件見表 3。</figcaption>
+    <figcaption><b>圖 2　控制迴圈。</b>方塊顏色表示該步驟由誰負責（同圖 1）。① 只在任務開始時執行一次：Qwen 讀任務文字，為清單中每種物件指定目的容器；任務若沒有提到容器（例如「clean up the table」），harness 改用場景的預設指示重新解析。② 到 ⑥ 反覆執行。④ 送出的句子固定為 <code>Pick up the ＜物件＞ and place it in the ＜容器＞</code>，與訓練資料的句型一致。⑥ 讓手臂回到起始姿勢：pi0.5 的每一句都從這個姿勢開始，② 也需要手臂靜止時的影像。起始姿勢下夾爪仍會入鏡，開啟拍照姿勢時，② 會先把手臂移開再拍照（第 3 節）。迴圈在 ② 判定桌上已無清單內物件時結束；其他停止條件見表 3。</figcaption>
   </figure>
 
   <h2><span>3</span>桌面判斷：只問「還在不在桌上」</h2>
@@ -215,6 +215,9 @@
     </tbody>
   </table></div>
   <p style="margin-top:14px">物件清單有兩種模式。<b>固定清單</b>（預設）只處理設定中列出的種類，判斷最穩也最快。<b>動態清單</b>每一輪多問一次「桌上還有什麼」，把清單外的物件加進來並依任務文字指定容器，用來處理訓練時沒出現過的物件；容器、桌面、手臂這類名稱會被濾掉，不會被當成物件。</p>
+  <p>判斷用的影像另外有兩個設定，都在網頁的「⚙ 設定」中調整並存在 <code>view.json</code>。每次任務開始時讀取一次，並記在該次的 <code>metadata.json</code>；任務進行中修改，不影響正在執行的任務。</p>
+  <p><b>Qwen 看的範圍。</b>交給 Qwen 的側面影像可以只保留一個多邊形範圍：操作者在設定畫面上沿桌布邊緣點出 3 到 40 個點，把紅盒、藍籃的內部留在範圍外。範圍外的像素塗成灰色，影像再裁成多邊形的外接矩形。容器裡的物件因此不會出現在 Qwen 的畫面中，配合「不在桌上即視為完成」的規則，可避免已收好的物件被誤判成還在桌上。範圍只影響 Qwen，pi0.5 收到的仍是完整的側面與腕部影像。每次判斷會同時存下 Qwen 實際看到的影像（<code>judge_＜n＞_third.jpg</code>，也就是對話中的縮圖）與原圖（<code>judge_＜n＞_full.jpg</code>）。沒有設定範圍時，Qwen 看整張影像。</p>
+  <p><b>拍照姿勢。</b>手臂在起始姿勢時，夾爪會出現在側面影像中，擋住一部分桌面。開啟拍照姿勢後，每次看桌面前手臂先移到另一個姿勢：只改設定的關節（預設 elbow_flex 70°、wrist_flex 10°、夾爪 10），其餘維持起始姿勢的角度。手臂停止 0.3 秒後才取影像，取完立刻移回起始姿勢，回程與 Qwen 的判斷同時進行，所以每一輪只多出前往拍照姿勢的時間。下一句指令送出前，harness 會先確認手臂已回到起始姿勢，因為 pi0.5 的訓練資料都從起始姿勢開始。移動速度為每秒 90°，依轉動最多的關節換算，單程 0.4 到 5 秒。此功能預設關閉，開啟前可以先用設定中的「測試」按鈕確認姿勢。</p>
 
   <h2><span>4</span>何時算「這一次夾完了」</h2>
   <p>pi0.5 不會回報自己做完了，harness 必須從觀測推斷。最直接的訊號是「夾爪閉合後又張開」，但物件滑掉時 pi0.5 也會張開夾爪再夾一次，只看夾爪會把重夾誤判為結束。Harness 因此加上位置條件：夾爪必須在容器上方張開才算放下。</p>
@@ -290,18 +293,19 @@
       <tr><td>連續三輪沒有可執行的動作</td><td>停止</td></tr>
     </tbody>
   </table></div>
-  <p style="margin-top:14px">每一輪的側面影像、Qwen 的原始回答、送出的句子與結束原因都會存檔。實驗分頁另外為每次試驗記錄完成物品數、總時間與指令次數，並依 pi0.5 權重分開統計，用來比較不同權重在同一個 harness 下的完成率。</p>
+  <p style="margin-top:14px">每一輪的側面影像、Qwen 的原始回答、送出的句子與結束原因都會存檔。實驗分頁另外為每次試驗記錄完成物品數、總時間與指令次數，並依「pi0.5 權重＋規劃模型」的組合分開統計，用來比較不同權重或不同大小的 Qwen 在同一個 harness 下的完成率。</p>
 
   <h2><span>6</span>限制</h2>
   <ul>
     <li><b>看不到容器內部。</b>放錯容器、掉到桌外的物件都會被算成完成；實驗紀錄中的完成數需要人工核對。</li>
+    <li><b>範圍外的物件會被當成已收好。</b>Qwen 看的範圍是畫面上固定的多邊形。物件落在範圍外（例如滾到桌布邊緣），或相機、桌布移動後沒有重新設定範圍，Qwen 都看不到這些物件，harness 會把它們算成完成。</li>
     <li><b>完全依賴 Qwen 的視覺判斷。</b>Qwen 漏看一個物件，任務會提前結束；較小的 9b 模型較快但較容易漏看。</li>
     <li><b>結束判定依賴容器位置。</b>shoulder_pan 的判定區間來自訓練資料中的擺放位置。</li>
     <li><b>空手放開無法分辨。</b>物件在半路掉落、手臂仍空手轉到容器上方張開時，這次嘗試會照常結束，要等下一輪看桌面才會發現。</li>
     <li><b>指令句型固定。</b>pi0.5 只學過五種物件與各自的容器；其他組合會照同樣句型送出，但不保證能執行。</li>
   </ul>
 
-  <footer>圖表中的數值為目前的預設設定（<code>config.json</code>），可在網頁的設定中調整。</footer>
+  <footer>圖表中的數值為目前的預設設定（<code>config.json</code>），可在網頁的設定中調整；Qwen 看的範圍與拍照姿勢存在 <code>view.json</code>。</footer>
 </article>
 </body>
 </html>

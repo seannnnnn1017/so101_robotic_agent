@@ -71,6 +71,84 @@ MY_SERVERS = HERE / 'servers'
 VENV_BIN = SERVER_DIR / 'venv' / 'bin'
 PREVIEW = Path('/dev/shm/so101_agent_dry' if os.environ.get('DRY_RUN') == '1' else '/dev/shm/so101_agent')
 RUNS = HERE / 'runs'
+# who looks at the table: 'sam3' = SAM 3 (sam3_judge.py) finds the kinds by text prompt and the planner model only
+# reads that result (it never gets a picture); 'vlm' = the planner model answers from the picture, as in the live folder
+JUDGE = dict(mode='vlm', threshold=0.5, thresholds={}, prompts={}, **{})
+JUDGE.update(CFG.get('judge', {}))
+if os.environ.get('JUDGE'):
+    JUDGE['mode'] = os.environ['JUDGE']
+_SAM3, _SAM3_LOCK = None, threading.Lock()
+HTTPS_URL = ''
+
+
+def sam3():
+    global _SAM3
+    with _SAM3_LOCK:
+        if _SAM3 is None:
+            from sam3_judge import Sam3Judge
+            _SAM3 = Sam3Judge()
+            print(f'SAM 3 loaded in {_SAM3.load_s:.1f} s', flush=True)
+        return _SAM3
+
+
+def sam3_look(rgb, names, dyn=None):
+    """-> (on: {name: bool}, scores: {name: best score}, picture with the masks as JPEG bytes, seconds).
+    dyn: things outside config.json that were added during the task: {name: dict(prompts, threshold)}."""
+    from sam3_judge import Sam3Judge, overlay
+    from PIL import Image
+    t = time.time()
+    dyn = dyn or {}
+    th = {**JUDGE['thresholds'], **{n: d['threshold'] for n, d in dyn.items()}}
+    inst = sam3().detect(rgb, {x: dyn[x]['prompts'] if x in dyn else (JUDGE['prompts'].get(x) or [x]) for x in names}, keep_masks=True,
+                         first={x for x in names if x not in dyn})
+    on = Sam3Judge.table_state(inst, JUDGE['threshold'], th)
+    buf = io.BytesIO()
+    Image.fromarray(overlay(rgb, inst, on, JUDGE['threshold'], th)).save(buf, 'JPEG', quality=90)
+    return on, {x: (v[0]['score'] if v else 0.0) for x, v in inst.items()}, buf.getvalue(), round(time.time() - t, 2)
+
+
+OPEN_MIN_SCORE = 0.25      # a thing the planner model names is followed by SAM 3 only if SAM 3 finds it at least this well
+
+
+def sam3_others(p, rgb, dyn, t_task):
+    """Open list (fixed object types off): the planner model looks at the picture ONCE and names what is on the table
+    besides the known kinds. A name SAM 3 can find in the same picture is added to the list (the task text decides
+    its container, GoalPlanner.bind_new) and is followed by SAM 3 from then on, with a threshold set from the score it
+    got here (a transparent glove scores 0.3-0.6, pliers / scissors / a box cutter 0.8-0.98). A name SAM 3 cannot find
+    is not added: it is reported, never acted on.
+    -> dict(seconds, listed, added={name: container}, unlocated=[name], raw)"""
+    from goal_planner import OTHERS_PROMPT
+    from base import encode_image
+    t = time.time()
+    r = p._post(dict(system='', images=[encode_image(rgb, size=p.current_size)],
+                     text=OTHERS_PROMPT.format(images='exterior camera', places=' or '.join(f'the {x}' for x in p.places),
+                                               known=', '.join(p.objects) or '(none)'),
+                     max_new_tokens=200, temperature=0.0, thinking=False))
+    d = p._json(r.get('text', ''))
+    names = []
+    for n in p._inv_names(d.get('others') if isinstance(d, dict) else None):
+        if not p._match_obj(n) and not any(p._same_obj(n, x) for x in names):
+            names.append(n)
+    added, unlocated, same = [], [], []
+    if names:
+        from sam3_judge import Sam3Judge
+        known = {x: dyn[x]['prompts'] if x in dyn else (JUDGE['prompts'].get(x) or [x]) for x in p.objects}
+        inst = sam3().detect(rgb, {**known, **{n: [n] for n in names}}, keep_masks=True, exclusive=False)
+        raw = {n: inst[n][0]['score'] if inst[n] else 0.0 for n in names}
+        Sam3Judge._exclusive(inst, first=set(known))
+        for n in names:
+            sc = inst[n][0]['score'] if inst[n] else 0.0
+            if sc >= OPEN_MIN_SCORE:
+                dyn[n] = dict(prompts=[n], threshold=round(max(0.2, 0.6 * sc), 2), first=sc)
+                added.append(n)
+            elif raw[n] >= OPEN_MIN_SCORE:        # another name for something that is already followed
+                same.append(n)
+            else:
+                unlocated.append(n)
+        if added:
+            p.bind_new(added, t_task, [])
+    return dict(seconds=round(time.time() - t, 1), listed=names, added={n: p.goal.get(n) for n in added}, unlocated=unlocated, same=same,
+                scores={n: dyn[n]['first'] for n in added}, raw=' '.join(r.get('text', '').split())[:300])
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 ARM = CFG['arm']
 
@@ -678,11 +756,19 @@ class Agent:
                                                                       headers={'Content-Type': 'application/json'}), timeout=20).read()
                     except Exception:                                    # noqa: BLE001
                         pass
+        use_sam3 = JUDGE['mode'] == 'sam3'
+        # fixed object types off in SAM 3 mode: the planner model is shown the picture only to NAME what else is there
+        # (first round and before saying done, sam3_others); where things are is still SAM 3's answer every round
+        open_list = use_sam3 and not o.get('fixed_objects', True)
+        dyn, self.unlocated = {}, []
         p = self.planner = GoalPlanner(task=task, url=vlm['url'], backend=vlm['backend'], model=vlm['model'], objects=list(objects),
                                        places=tuple(CFG['places']), views='ext', top_view=False, order='llm', parse='quote',
-                                       dynamic=not o.get('fixed_objects', True), others_add_known=False, skill_stats=True,
+                                       dynamic=not o.get('fixed_objects', True) and not use_sam3, others_add_known=False, skill_stats=True,
                                        absent_is_done=True, scene_note=CFG.get('scene_note', ''))
         p.confirm_n = 1
+        if use_sam3:
+            p.state_source = 'detector'           # plan() never asks the model where things are
+            sam3()                                # loaded before the clock starts
         # fixed_objects off: the five kinds are only the starting list. Every judgement also asks "what else is on the
         # table"; a thing outside the list is added (seen once is enough: the picture is still) and gets its container
         # from the task text; a thing added this way that is not listed 3 times in a row is dropped again.
@@ -744,8 +830,31 @@ class Agent:
                     (self.run_dir / f'judge_{k:03d}_{c}.jpg').write_bytes(b)
                 t = time.time()
                 before = set(p.objects)
-                ps = p.plan(seen, img['wrist'], k, time.time() - self.t0, self.command)
-                j = dict(n=k, t=round(time.time() - self.t0, 1), raw=' '.join(ps.raw.split()), notes=ps.reasoning, action=ps.action,
+                det = sam = oth = None
+
+                def look():
+                    # on the table = SAM 3 found the kind; not found = taken to be at its goal (as absent_is_done does
+                    # for the VLM's answer), or 'other' for a kind the task sends nowhere
+                    on, scores, pic, sam_s = sam3_look(seen, list(p.objects), dyn)
+                    (self.run_dir / f'judge_{k:03d}_sam3.jpg').write_bytes(pic)
+                    return ({x: 'table' if on[x] else (p.goal[x] if p.goal.get(x) in CFG['places'] else 'other') for x in p.objects},
+                            dict(seconds=sam_s, scores=scores, on=on))
+                if use_sam3:
+                    if open_list and k == 1:              # what else is on the table (one picture question)
+                        oth = sam3_others(p, seen, dyn, time.time() - self.t0)
+                    det, sam = look()
+                ps = p.plan(seen, img['wrist'], k, time.time() - self.t0, self.command, det_state=det, det_fresh=set(det) if det else None)
+                if open_list and ps.action == 'DONE' and oth is None:
+                    # before saying done: look once more for things outside the list (something may have been hidden
+                    # or put on the table meanwhile); anything new is judged and planned in this same round
+                    oth = sam3_others(p, seen, dyn, time.time() - self.t0)
+                    if oth['added']:
+                        det, s2 = look()
+                        sam = dict(s2, seconds=round(sam['seconds'] + s2['seconds'], 2))
+                        ps = p.plan(seen, img['wrist'], k, time.time() - self.t0, self.command, det_state=det, det_fresh=set(det))
+                if oth:
+                    self.unlocated = sorted(set(self.unlocated) | set(oth['unlocated']))
+                j = dict(n=k, t=round(time.time() - self.t0, 1), raw=(f"SAM 3 ({sam['seconds']} s): " + ', '.join(f"{x} {sam['scores'][x]:.2f}{' ✓' if sam['on'][x] else ''}" for x in sam['on'])) if sam else ' '.join(ps.raw.split()), notes=ps.reasoning, action=ps.action, sam3=sam, others=oth,
                          where={x: p.confirmed.get(x, '?') for x in p.objects}, goal=dict(p.goal), seconds=round(time.time() - t, 1))
                 j['added'] = {x: p.goal.get(x) for x in p.objects if x not in before}
                 j['dropped'] = [x for x in before if x not in p.objects]
@@ -814,6 +923,8 @@ class Agent:
                             tmp.write_text(json.dumps(dict(t=time.time(), joints=photo)))
                             os.replace(tmp, PREVIEW / 'reset_to.json')
                     ARMP.send('/reset')
+                elif ARMP.state == 'holding':            # stop arrived after the run had ended: stop() sent nothing
+                    ARMP.send('/reset')
                 ARMP.wait_state(('resetting',), 5)
                 if not ARMP.wait_state(('ready',), 60):
                     raise RuntimeError(ARMP.message or '手臂沒有回到起始姿勢，請檢查手臂')
@@ -841,6 +952,8 @@ class Agent:
                'max_attempts': f"停止：已達嘗試次數上限 {o['max_attempts']}"}.get(result, result)
         if self.given_up:
             msg += f"；放棄的種類：{', '.join(self.given_up)}"
+        if getattr(self, 'unlocated', None):
+            msg += f"；清單外、Qwen 看到但 SAM 3 找不到所以沒處理：{', '.join(self.unlocated)}"
         if result != 'done' and left:
             msg += f"；仍在桌上：{', '.join(left)}"
         with self.lock:
@@ -855,7 +968,7 @@ class Agent:
             total = self.exp.get('total') or len(seen)
             rec = dict(id=self.run_dir.name, time=time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.t0)),
                        weights=ARMP.model['model'] if ARMP.model else '?', yaml=ARMP.model['yaml'] if ARMP.model else '',
-                       planner=vlm['model'], task=task, done=min(auto_done, total), total=total, seconds=seconds, attempts=n_attempts,
+                       planner=vlm['model'] + (' + SAM 3' if JUDGE['mode'] == 'sam3' else ''), task=task, done=min(auto_done, total), total=total, seconds=seconds, attempts=n_attempts,
                        result='gave_up' if result == 'done' and self.given_up else result.split(':')[0], auto_done=auto_done, auto_total=len(seen), fixed_objects=bool(o.get('fixed_objects', True)),
                        note='', message=msg)
             with _exp_lock:
@@ -1035,7 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path in ('/docs', '/docs/', '/docs/index.html'):          # the architecture page
             self._send(200, (HERE / 'docs' / 'index.html').read_bytes(), 'text/html; charset=utf-8')
         elif u.path == '/api/config':
-            self._json(dict(task=CFG['task'], objects=CFG['objects'], places=CFG['places'], timing=CFG['timing'], vlm=CFG['vlm'],
+            self._json(dict(task=CFG['task'], objects=CFG['objects'], places=CFG['places'], timing=CFG['timing'], vlm=CFG['vlm'], judge=JUDGE['mode'], https_url=HTTPS_URL,
                             models=load_models(), view=VIEW, start_pose=START_POSE, trained=sorted(TRAINED), default_task=CFG['task'], default_yaml=CFG.get('default_yaml'), weights_dir=str(WEIGHTS_DIR)))
         elif u.path == '/api/status':
             self._json(status(int(q.get('since', ['0'])[0]), q.get('yaml', [''])[0]))
@@ -1064,7 +1177,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif (mt := re.fullmatch(r'/stream/(third|wrist)', u.path)):
             self._stream(mt[1])
-        elif (mt := re.fullmatch(r'/runs/([\w]+)/(judge_\d+_(?:third|wrist)\.jpg)', u.path)) and (RUNS / mt[1] / mt[2]).is_file():
+        elif (mt := re.fullmatch(r'/runs/([\w]+)/(judge_\d+_(?:third|wrist|sam3)\.jpg)', u.path)) and (RUNS / mt[1] / mt[2]).is_file():
             self._send(200, (RUNS / mt[1] / mt[2]).read_bytes(), 'image/jpeg')
         else:
             self._json({'error': 'not found'}, 404)
@@ -1202,6 +1315,14 @@ def main():
     try:
         dns = json.loads(names)['Self']['DNSName'].rstrip('.')
         HOSTS.update({f'{dns}:{port}', f"{dns.split('.')[0]}:{port}"})
+        # voice input needs an https page: `sudo tailscale serve --bg --https=<https_port> http://127.0.0.1:<port>`
+        # (README). Requests that come through it carry the tailnet name and that port as their Host.
+        hp = int(os.environ.get('HTTPS_PORT', CFG.get('https_port', 0)) or 0)
+        if hp:
+            global HTTPS_URL
+            HTTPS_URL = f'https://{dns}' + ('' if hp == 443 else f':{hp}') + '/'
+            HOSTS.update({f'{dns}:{hp}', dns} if hp == 443 else {f'{dns}:{hp}'})
+            print(f'https (through tailscale serve): {HTTPS_URL}', flush=True)
     except Exception:                                                    # noqa: BLE001
         pass
     HOSTS.update({f'{a}:{port}' for a in addrs} | {f'localhost:{port}'})

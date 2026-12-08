@@ -1,5 +1,6 @@
 {
-  "port": 8770,
+  "port": 8771,
+  "https_port": 8443,
   "task": "Put the sharp objects in the red box and the other items in the blue basket",
   "places": [
     "red box",
@@ -64,6 +65,32 @@
       "qwen3.8:27b",
       "qwen3.5:9b"
     ]
+  },
+  "judge": {
+    "mode": "sam3",
+    "threshold": 0.5,
+    "prompts": {
+      "knife": [
+        "silver knife"
+      ],
+      "syringe": [
+        "syringe"
+      ],
+      "glass bottle": [
+        "dropper bottle"
+      ],
+      "gauze": [
+        "white cloth"
+      ],
+      "cotton ball": [
+        "cotton ball"
+      ]
+    },
+    "thresholds": {
+      "knife": 0.2,
+      "glass bottle": 0.4,
+      "gauze": 0.45
+    }
   },
   "release_zones": {
     "red box": [
