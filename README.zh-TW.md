@@ -298,6 +298,7 @@ SAM 3 對 "scalpel"、"gauze"、"glass bottle" 這些名稱幾乎是 0 分，所
 - 鐘子恒
 - 戴立紘
 - 賴冠儒
+- Kyle ([@Kylehsu0225](https://github.com/Kylehsu0225))
 
 ## 變更紀錄
 

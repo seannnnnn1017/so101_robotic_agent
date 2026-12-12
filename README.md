@@ -356,6 +356,7 @@ not stored with those pictures).
 - 鐘子恒
 - 戴立紘
 - 賴冠儒
+- Kyle ([@Kylehsu0225](https://github.com/Kylehsu0225))
 
 ## Change log
 
