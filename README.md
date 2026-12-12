@@ -9,10 +9,10 @@
 
 規則：SAM 3 找到（分數 ≥ 門檻）＝還在桌上；沒找到＝視為已放好。提示詞和門檻在 `config.json` 的 `judge`：
 
-    "judge": {"mode": "sam3", "prompts": {"knife": ["silver knife"], ...}, "threshold": 0.5, "thresholds": {"knife": 0.2, ...}}
+    "judge": {"mode": "sam3", "prompts": {"knife": ["long thin metal tool"], ...}, "threshold": 0.5, "thresholds": {"knife": 0.78, ...}}
 
 `mode` 改成 `vlm`（或啟動時 `JUDGE=vlm ./start.sh`）就回到原版的行為。SAM 3 不認得 "scalpel"、"gauze"、"glass bottle"
-這幾個詞（分數是 0），所以提示詞是外觀的說法（silver knife / white cloth / dropper bottle），換物件時要重新挑。
+這幾個詞（分數是 0），所以提示詞是外觀的說法（long thin metal tool / white cloth / dropper bottle），換物件時要重新挑。
 
 - 網頁 port 是 **8771**（原版 8770），不動手臂的測試：`DRY_RUN=1 UI_PORT=8772 ./start.sh`。
 - 手臂同時只能給一個程式用：要在真實手臂上試這一版，先在原版頁面「結束連線」。
@@ -24,6 +24,15 @@
   或被當成清單裡的 knife）、瓶蓋（被叫成 cotton ball）。和清單同名的東西會叫「second knife」。
   驗證：128 張標註圖 0 張誤報清單外物件；今天 10 張真實畫面的清單外物件全部找到；追蹤邏輯有單元測試。
   還沒驗證：真實手臂上夾取途中的追蹤（東西被推動超過 80 px 會重新取名）。
+- **手術刀的提示詞**（2026-12-09）：`silver knife` ≥ 0.2 改成 `long thin metal tool` ≥ 0.78。手術刀反射到紅盒變成暗紅色、
+  或靠在玻璃瓶旁邊時，`silver knife` 只有 0.00–0.15（實機 101 次判斷、39 張有手術刀，漏 8 張，手術刀還在桌上就宣告完成）。
+  新提示詞：有手術刀 ≥ 0.83、沒有 ≤ 0.73（那是螺絲起子，離門檻不遠；美工刀 0.53、剪刀 0.44）；實機 101/101，
+  128 張標註圖仍 128/128，之後沒用來挑提示詞的一次任務 7/7。門檻是在這批圖上挑的，偏樂觀。試過的 36 個提示詞裡
+  叫名字的（scalpel、surgical knife）幾乎是 0 分，描述外形材質的才有用。
+- **貼著畫面邊緣的不算**（2026-12-09，`sam3_judge.drop_border`）：固定的五種也套用，遮罩 ≥ 50 % 在可視區域邊緣 8 px 內就丟掉。
+  右緣一條白色的東西會被 `white cloth` 打 0.36–0.69（紗布門檻 0.45），紗布收走後可能一直以為還在。
+  第一版門檻用 20 %，把放在畫面下緣、被切掉一部分的紗布（22 %）也丟了，三次判斷說沒有紗布；用實機的區域多邊形量：
+  假框 69–100 %，真的物件 ≤ 27 %。本機用灰色區域估可視範圍會低估這個比例，要用 view.json 的多邊形和 `_full.jpg` 量。
 - **任務沒寫容器時**（2026-12-08）：容器照場景的預設指示分（銳器 red box、其他 blue basket），但只處理使用者那句話要收的物件
   （另外問 Qwen 一次「這句任務要動哪些物件」，`task_scope`；14 種說法 × 2 組清單 28/28）。以前「把手術刀收起來」會把全部都收走。
   固定物件類型關掉時，清單外的東西先照使用者的原句決定容器（「把剪刀放 blue basket」），原句沒寫才用預設；
@@ -42,7 +51,7 @@
 
     ~/pi05_inference/venv/bin/python eval_sam3.py          # 寫到 eval_sam3/*.json（所有分數都留著）
     python3 score_sam3.py eval_sam3 ~/Desktop/so101_robotic_agent/runs/_vlm_accuracy_20261204 \
-        --prompts "knife=silver knife,syringe=syringe,glass bottle=dropper bottle,gauze=white cloth,cotton ball=cotton ball" \
+        --prompts "knife=long thin metal tool,syringe=syringe,glass bottle=dropper bottle,gauze=white cloth,cotton ball=cotton ball" \
         --thresholds "knife=0.2,glass bottle=0.4,gauze=0.45"
 
 結果見 `docs/SAM3_EVAL.md`。以下是原版的說明（port 請自行換成 8771）。

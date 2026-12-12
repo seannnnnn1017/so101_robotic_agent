@@ -3,6 +3,8 @@
 資料：`so101_robotic_agent/runs/_vlm_accuracy_20261204` 的 130 張判斷畫面（128 張有標註）和 28 張雜物畫面（27 張計分），
 和 2026-12-04 比較 Qwen 9b / 27b 用的是同一批圖、同一份標註。題目：五種物件各自「還在不在桌上」，一張圖五種全對才算對。
 
+（2026-12-09 起平台的 knife 改用 "long thin metal tool" ≥ 0.78，見 README；下面的數字是當時的設定。）
+
 提示詞與門檻：knife = "silver knife" ≥ 0.2；syringe = "syringe" ≥ 0.5；glass bottle = "dropper bottle" ≥ 0.4；
 gauze = "white cloth" ≥ 0.45；cotton ball = "cotton ball" ≥ 0.5。
 

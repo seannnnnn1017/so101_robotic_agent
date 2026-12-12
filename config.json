@@ -71,7 +71,7 @@
     "threshold": 0.5,
     "prompts": {
       "knife": [
-        "silver knife"
+        "long thin metal tool"
       ],
       "syringe": [
         "syringe"
@@ -87,7 +87,7 @@
       ]
     },
     "thresholds": {
-      "knife": 0.2,
+      "knife": 0.78,
       "glass bottle": 0.4,
       "gauze": 0.45
     }

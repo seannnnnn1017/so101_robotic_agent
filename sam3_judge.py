@@ -29,6 +29,10 @@ EXCLUSIVE_MIN, EXCLUSIVE_IOU = 0.2, 0.6     # see Sam3Judge._exclusive
 # (rims / the base have >= 45 % of their mask within BORDER_PX of the border; real things, also a screwdriver that
 # reaches out of the picture, <= 1 %).
 GENERIC_PROMPT, GENERIC_MIN, BORDER_PX, BORDER_FRAC = 'small object', 0.72, 8, 0.2
+# listed kinds (drop_border): with the real region polygon, the white strip at the right edge has 0.69-1.0 of its mask
+# along the border; a gauze / cotton ball lying at the bottom edge, partly cut off by the picture, 0.22-0.27 (and was
+# dropped at 0.2 on 2026-12-09: three judgements said 'no gauze').
+BORDER_FRAC_LISTED = 0.5
 RAW_THRESHOLD = 0.05      # everything above this is returned, so thresholds can be studied afterwards
 
 
@@ -108,6 +112,29 @@ class Sam3Judge:
 
 def _same_thing(a, b):
     return int((a['mask'] & b['mask']).sum()) >= 0.5 * min(a['area'], b['area'])
+
+
+def _safe_area(shape, inside=None):
+    """True where a mask pixel is NOT along the border of the planner's region."""
+    import cv2
+    ok = np.ones(shape[:2], np.uint8) if inside is None else inside.astype(np.uint8).copy()
+    ok[0, :] = ok[-1, :] = 0; ok[:, 0] = ok[:, -1] = 0
+    return cv2.erode(ok, np.ones((2 * BORDER_PX + 1, 2 * BORDER_PX + 1), np.uint8)) > 0
+
+
+def drop_border(inst, inside=None):
+    """Removes, in place, the instances that lie along the border of the planner's region (>= BORDER_FRAC of the mask
+    within BORDER_PX of it; BORDER_FRAC_LISTED here): what pokes into the picture there is a container's rim or the robot's base, not a thing
+    on the table. A white strip at the right edge scored 0.36-0.49 as 'white cloth' (gauze counts from 0.45)."""
+    safe = None
+    for name, v in inst.items():
+        keep = []
+        for d in v:
+            if safe is None:
+                safe = _safe_area(d['mask'].shape, inside)
+            if int((d['mask'] & ~safe).sum()) < BORDER_FRAC_LISTED * d['area']:
+                keep.append(d)
+        inst[name] = keep
 
 
 def unknown_things(generic, counted, inside=None, min_score=GENERIC_MIN):

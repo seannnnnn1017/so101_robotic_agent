@@ -101,6 +101,7 @@ def sam3_look(rgb, names, generic=False, inside=None):
         prompts['\0generic'] = [sj.GENERIC_PROMPT]
     inst = sam3().detect(rgb, prompts, keep_masks=True, exclusive=False)
     gen = inst.pop('\0generic', [])
+    sj.drop_border(inst, inside)
     sj.Sam3Judge._exclusive(inst)
     on = sj.Sam3Judge.table_state(inst, JUDGE['threshold'], JUDGE['thresholds'])
     counted = [d for x, v in inst.items() for d in v if d['score'] >= JUDGE['thresholds'].get(x, JUDGE['threshold'])]
