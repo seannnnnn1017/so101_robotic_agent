@@ -183,6 +183,10 @@ SAM 3 對 "scalpel"、"gauze"、"glass bottle" 這些名稱幾乎是 0 分，所
 ## 訓練資料與權重
 
 資料和權重太大（資料約 7 GB、權重 62 GB），不在這個 repo 裡，放在實驗室 NAS 的 `Student_Work/Sean/so101/`。
+其中兩項另外放在 Hugging Face 的私有 repo（需要擁有者開權限才看得到）：
+
+- 真實資料 `real_500`：[`op23756778/so101_5tasks_real500`](https://huggingface.co/datasets/op23756778/so101_5tasks_real500)（dataset；`robot/` 裡有 follower 校正檔和起始姿勢）
+- 目前使用的權重：[`op23756778/pi05_so101_simold979_simnew901_real500x2_14000steps`](https://huggingface.co/op23756778/pi05_so101_simold979_simnew901_real500x2_14000steps)（model）
 
 ### 資料（`so101/data/`）
 

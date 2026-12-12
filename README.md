@@ -224,7 +224,11 @@ the picture).
 ## Training data and weights
 
 The data and the weights are too large for this repository (about 7 GB of data, 62 GB of weights). They are on the
-lab NAS under `Student_Work/Sean/so101/`.
+lab NAS under `Student_Work/Sean/so101/`. Two of them are also on Hugging Face, in private repositories (access has to be
+granted by the owner):
+
+- the real data `real_500`: [`op23756778/so101_5tasks_real500`](https://huggingface.co/datasets/op23756778/so101_5tasks_real500) (dataset; `robot/` holds the follower calibration and the start pose)
+- the checkpoint in use: [`op23756778/pi05_so101_simold979_simnew901_real500x2_14000steps`](https://huggingface.co/op23756778/pi05_so101_simold979_simnew901_real500x2_14000steps) (model)
 
 ### Data (`so101/data/`)
 
