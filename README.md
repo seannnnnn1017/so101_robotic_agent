@@ -1,234 +1,370 @@
+<p align="center"><b>English</b> | <a href="README.zh-TW.md">繁體中文</a></p>
+
 # so101_robotic_agent
 
-真實 SO-101 手臂的桌面整理 agent：使用者用一句話下任務，系統反覆「看桌面 → 選下一樣 → 夾取放置」直到完成。
-在 Jetson Thor 上跑，三個模型各做一件事：
+A table-clearing agent for a real SO-101 arm. The user gives a task in one sentence; the system repeats
+"look at the table → choose the next object → pick and place" until the task is done. It runs on a Jetson Thor,
+with three models that each do one job:
 
-| 角色 | 模型 | 輸入 | 輸出 |
+| Role | Model | Input | Output |
 |---|---|---|---|
-| 看桌面 | SAM 3（`sam3_judge.py`） | 側面相機一張圖、每種物件一個文字提示 | 每種物件還在不在桌上 |
-| 理解任務、選下一步 | Qwen（Ollama，`planner/goal_planner.py`） | 任務文字、桌面狀態（**只有文字，不看圖**） | 下一個要夾的物件，或宣告完成 |
-| 動手 | pi0.5（`~/pi05_inference` 的 policy server） | 側面與腕部相機、關節角度、一句指令 | 關節目標 |
+| Look at the table | SAM 3 (`sam3_judge.py`) | one side-camera picture, one text prompt per kind of object | which kinds are still on the table |
+| Understand the task, choose the next step | Qwen (Ollama, `planner/goal_planner.py`) | the task text and the table state (**text only, no picture**) | the next object to pick, or "done" |
+| Move the arm | pi0.5 (policy server in `~/pi05_inference`) | side and wrist cameras, joint angles, one sentence | joint targets |
 
-原本的版本由 Qwen 直接看圖判斷桌面（tag `vlm-judge-20261204`）；這一版改由 SAM 3 判斷，Qwen 只讀文字。
-比較結果見 [評估](#評估)。
+In the original version Qwen judged the table from the picture itself (tag `vlm-judge-20261204`). In this version
+SAM 3 judges the table and Qwen only reads text. See [Evaluation](#evaluation) for the comparison.
 
-## 架構
+## Architecture
 
-![系統架構](docs/architecture.png)
+![System architecture](docs/architecture.png)
 
-**圖 1　系統架構。** (a) 每個任務開始時，Qwen 把使用者的句子轉成目標 *G*：每種物件要去哪個容器，或不處理。
-(b) 之後每一輪：手臂在起始姿勢時側面相機拍一張圖，SAM 3 用文字提示找出每種物件，經過規則過濾後得到桌面狀態 *S*；
-Qwen 只讀 *S*、*G* 和先前的嘗試紀錄，選出下一個物件；程式把它套進訓練時的固定句型交給 pi0.5 執行；
-夾爪在容器上方放開（或逾時）後手臂回到起始姿勢，進入下一輪。虛線是「固定物件類型」關掉時才有的路徑：
-SAM 3 另外找出清單外的東西，由 Qwen 看特寫取名後加入清單。圖由 `docs/make_architecture.py` 產生。
+**Figure 1. System architecture.** (a) At the start of a task, Qwen turns the user's sentence into a goal *G*: the
+container each kind of object goes to, or "leave it". (b) Then, every round: with the arm at its start pose the side
+camera takes one picture; SAM 3 finds each kind of object from its text prompt, and rule-based filters turn the result
+into the table state *S*. Qwen reads only *S*, *G* and the earlier attempts and chooses the next object. The code puts
+it into the fixed sentence used in training and hands it to pi0.5. When the gripper opens over a container (or time runs
+out) the arm returns to the start pose and the next round begins. Dashed lines exist only when "fixed object types" is
+switched off: SAM 3 also finds things that are not in the list, and Qwen names each new one from a close-up.
+The figure is drawn by `docs/make_architecture.py`.
 
-## 快速開始
+## Scene
 
-    ./start.sh                              # 真實手臂，http://100.119.202.45:8771/（Tailscale 位址）
-    DRY_RUN=1 UI_PORT=8772 ./start.sh       # 不動手臂：畫面是靜態圖，每個指令假裝執行 6 秒，SAM 3 和 Qwen 是真的
-    DRY_RUN=1 DRY_RUN_IMAGE=<jpg> UI_PORT=8772 ./start.sh     # 指定那張靜態圖（例如 runs/<時間>/judge_001_full.jpg）
-    JUDGE=vlm ./start.sh                    # 回到由 Qwen 看圖判斷桌面
+![Scene](docs/media/scene.jpg)
 
-- 沒有登入機制：同一個 tailnet 裡的裝置都開得到，也都能讓手臂動。
-- 手臂同時只能給一個程式用。別的程式（`thor_deploy` 的控制台、另一份 agent）還連著時會拒絕連線。
-- Thor 重開機後 `/dev/ttyACM0` 要重新給權限：`sudo chmod 666 /dev/ttyACM0`。
-- SAM 3 權重放在 `weights/sam3/`（facebook/sam3，Hugging Face 上要申請授權），不在 repo 裡。
+**Figure 2. The scene and the camera views.** A table covered with a green cloth holds five kinds of object: scalpel,
+syringe, glass (dropper) bottle, gauze and cotton ball; the red sharps box and the blue basket stand behind them.
+(a) Full view of the fixed side camera (RealSense D435i); this is what pi0.5 sees. (b) The wrist camera on the gripper.
+(c) The picture given to SAM 3: only the table region marked in the settings (the inside of the box and the basket is
+hidden), with the masks and scores it found.
 
-### 語音輸入
+![One task, round by round](docs/media/rounds.jpg)
 
-輸入框旁的麥克風按鈕用瀏覽器的語音辨識（Chrome／Edge／Safari；Chrome 的辨識在 Google 的伺服器上做，需要網路）。
-辨識結果只會填進輸入框，要自己按 Enter 才送出。瀏覽器只讓 https 或 localhost 的頁面用麥克風，所以要先開一次轉送：
+**Figure 3. One real task, round by round** (2026-12-09, task "清空桌面" / "clear the table", weights
+`pi05_simold979_simnew901_real500x2_14000steps`, finished in 112.8 s). Each panel is the table as SAM 3 saw it in that
+round; below it is the step Qwen chose. The task is declared done when the count goes from 5 to 0.
 
-    sudo tailscale serve --bg --https=8443 http://127.0.0.1:8771      # 開機後自動恢復；取消：sudo tailscale serve reset
+![Teleoperated demonstrations](docs/media/demo_teleop.gif)
 
-然後用 `https://miislab.tail1a9a98.ts.net:8443/` 開頁面（port 在 config.json 的 `https_port`）。只有 tailnet 裡的裝置連得到。
+**Video 1. The five tasks** ([mp4](docs/media/demo_teleop.mp4)). Left: side camera; right: wrist camera; 2× speed.
+These are **teleoperated demonstrations** from the training set `real_500` (one episode per task), shown to illustrate the
+scene and the motions. They are **not recordings of the agent acting on its own**: the platform currently stores only
+the still picture of each round, not the execution.
 
-## 網頁流程
+## Quick start
 
-1. **連線**：選權重 → 「連線手臂」。檢查手臂與相機 → 啟動 policy server（還沒開的話約 3.5 分鐘）→ 手臂慢慢移到起始姿勢 → 待命。
-   換權重要先「結束連線」。
-2. **Agent 分頁**：在下方輸入任務送出。每一輪會貼出 SAM 3 看到的桌面（有遮罩和分數）、判斷結果、要 pi0.5 執行的句子。
-   「YOLO 模式」關（預設）＝每個動作要按「執行」手臂才會動；開＝不詢問直接執行，任務進行中也可以切換。
-3. **單獨測試 pi0.5 分頁**：每種物件兩顆容器按鈕（實心的是訓練過的組合），按下去直接把那一句送給 policy，不經過 Qwen；
-   也可以自己打一句原樣送出。夾爪放開或逾時後自動回原位。
-4. **實驗分頁**：見[實驗紀錄](#實驗紀錄)。
-5. **停止**：右上「停止並回原位」或 Esc。「強制中斷」等同 Ctrl+C。
+    ./start.sh                              # real arm, http://100.119.202.45:8771/ (Tailscale address)
+    DRY_RUN=1 UI_PORT=8772 ./start.sh       # no arm: a still picture, every command "runs" for 6 s; SAM 3 and Qwen are real
+    DRY_RUN=1 DRY_RUN_IMAGE=<jpg> UI_PORT=8772 ./start.sh     # choose the still (e.g. runs/<time>/judge_001_full.jpg)
+    JUDGE=vlm ./start.sh                    # back to Qwen judging the table from the picture
 
-架構說明頁（`docs/index.html`）在主網頁的 `/docs`。
+- There is no login: every device in the tailnet can open the page and move the arm.
+- Only one program can use the arm at a time. Connecting is refused while another one (the `thor_deploy` console,
+  a second copy of this agent) still holds it.
+- After the Thor reboots, `/dev/ttyACM0` needs its permission again: `sudo chmod 666 /dev/ttyACM0`.
+- The SAM 3 weights go in `weights/sam3/` (facebook/sam3, gated on Hugging Face); they are not in this repository.
 
-## 每一輪做什麼
+### Voice input
 
-    判斷    手臂在起始姿勢，側面相機一張圖 → SAM 3：清單裡每一種還在不在桌上
-            （不看盒內：沒找到的就當作已放好）
-    選擇    Qwen 讀桌面狀態和目標（只有文字），從還在桌上、任務要收的種類挑下一個
-    執行    程式組出訓練時的句子 Pick up the <英文名> and place it in the <容器>，/subtask <句子> ＋ /start
-            夾爪閉合後「在容器上方」張開 → 再等幾秒 → 結束；或逾時；或按「結束這次嘗試」
-    回原位  /reset（lerobot 把手臂帶回起始姿勢）→ 再判斷
+The microphone button next to the input box uses the browser's speech recognition (Chrome / Edge / Safari; Chrome
+does the recognition on Google's servers, so it needs the internet). The result only fills the input box; you still
+press Enter to send it. Browsers allow the microphone only on https or localhost pages, so set up forwarding once:
 
-任務要收的東西都不在桌上就宣告完成。同一種有好幾個不用特別處理：桌上還找得到就繼續夾。
+    sudo tailscale serve --bg --https=8443 http://127.0.0.1:8771      # restored at boot; undo: sudo tailscale serve reset
 
-## 桌面判斷（SAM 3）
+Then open `https://miislab.tail1a9a98.ts.net:8443/` (the port is `https_port` in config.json). Only devices in the
+tailnet can reach it.
 
-每張圖跑一次影像編碼器，每個提示詞再跑一次解碼器。Thor 上五個提示詞約 0.5–0.75 秒。設定在 `config.json` 的 `judge`：
+## Using the web page
 
-| 物件 | 提示詞 | 門檻 |
+1. **Connect**: choose the weights → "連線手臂" (connect). The page checks the arm and the cameras → starts the policy
+   server (about 3.5 minutes if it is not running yet) → moves the arm slowly to the start pose → waits. To change
+   weights, disconnect first.
+2. **Agent tab**: type a task and send it. Every round shows the table as SAM 3 saw it (masks and scores), the
+   judgement, and the sentence pi0.5 is asked to carry out. With "YOLO mode" off (the default) every action needs a click
+   on "執行" (run) before the arm moves; with it on, actions run without asking. It can be switched during a task.
+3. **pi0.5 test tab**: two container buttons per kind of object (the filled one is the trained combination). A click
+   sends that sentence straight to the policy, without Qwen. A free-text sentence can be sent as well. The arm returns
+   to the start pose when the gripper opens or time runs out.
+4. **Experiment tab**: see [Experiment records](#experiment-records).
+5. **Stop**: "停止並回原位" (stop and return) at the top right, or Esc. "強制中斷" (force stop) is the same as Ctrl+C.
+
+The page text is in Traditional Chinese. An architecture page (`docs/index.html`) is served at `/docs`.
+
+## What happens in one round
+
+    Judge    arm at the start pose, one side-camera picture → SAM 3: which listed kinds are still on the table
+             (the containers are not inspected: what is not found counts as put away)
+    Choose   Qwen reads the table state and the goal (text only) and picks the next kind among those that are
+             on the table and wanted by the task
+    Act      the code builds the training sentence "Pick up the <name> and place it in the <container>",
+             then /subtask <sentence> + /start
+             the gripper closes and later opens "over a container" → a few more seconds → end; or timeout;
+             or the user ends the attempt
+    Reset    /reset (lerobot brings the arm back to the start pose) → judge again
+
+The task is done when nothing it asks for is on the table. Several objects of one kind need no special handling:
+as long as one is found on the table, the agent keeps picking.
+
+## Judging the table (SAM 3)
+
+One pass of the image encoder per picture, then one decoder pass per prompt. Five prompts take about 0.5–0.75 s on
+the Thor. The settings are in `judge` in `config.json`:
+
+| Object | Prompt | Threshold |
 |---|---|---|
-| knife（手術刀） | `long thin metal tool` | 0.78 |
-| syringe（針筒） | `syringe` | 0.5 |
-| glass bottle（玻璃瓶） | `dropper bottle` | 0.4 |
-| gauze（紗布） | `white cloth` | 0.45 |
-| cotton ball（棉球） | `cotton ball` | 0.5 |
+| knife (scalpel) | `long thin metal tool` | 0.78 |
+| syringe | `syringe` | 0.5 |
+| glass bottle | `dropper bottle` | 0.4 |
+| gauze | `white cloth` | 0.45 |
+| cotton ball | `cotton ball` | 0.5 |
 
-SAM 3 對 "scalpel"、"gauze"、"glass bottle" 這些名稱幾乎是 0 分，所以提示詞用的是外形和材質的說法。**換物件要重新挑提示詞和門檻。**
+SAM 3 scores names such as "scalpel", "gauze" or "glass bottle" at almost 0, so the prompts describe shape and
+material instead. **New objects need their own prompt and threshold.**
 
-找到的實例再經過三條規則（`sam3_judge.py`）：
+Three rules are applied to the instances it finds (`sam3_judge.py`):
 
-- **門檻**：分數 ≥ 該種的門檻才算在桌上。
-- **一塊遮罩只算一種**（`_exclusive`）：兩種的遮罩幾乎重疊（IoU ≥ 0.6）時只留分數高的。針筒也會被 `dropper bottle` 打到 0.6。
-- **貼著可視區域邊緣的不算**（`drop_border`）：遮罩有一半以上落在邊緣 8 px 內就丟掉。伸進畫面的盒子邊、手臂底座不是桌上的東西；
-  右緣一條白色的東西會被 `white cloth` 打到 0.36–0.69，紗布收走後會讓系統以為還在。用實機的區域多邊形量：這類假框 69–100 %，
-  放在畫面下緣被切掉一部分的真物件 ≤ 27 %。
+- **Threshold**: an instance counts as "on the table" when its score reaches the threshold of its kind.
+- **One mask, one kind** (`_exclusive`): when the masks of two kinds nearly coincide (IoU ≥ 0.6), only the better
+  score is kept. A syringe also scores 0.6 for `dropper bottle`.
+- **Nothing along the border** (`drop_border`): an instance with half or more of its mask within 8 px of the border of
+  the visible region is dropped. A container's rim or the robot's base poking into the picture is not a thing on the
+  table; a white strip at the right edge scores 0.36–0.69 for `white cloth` and would keep the gauze "on the table"
+  after it is gone. Measured with the real region polygon: such false instances have 69–100 % of their mask along the
+  border, real objects partly cut off at the bottom edge at most 27 %.
 
-每次判斷的圖存成 `runs/<時間>/judge_NNN_sam3.jpg`，頁面上顯示的就是這張。
+The picture of every judgement is saved as `runs/<time>/judge_NNN_sam3.jpg`; that is the one shown on the page.
 
-### 固定物件類型關掉時（open list）
+### Open list (fixed object types off)
 
-設定裡的「固定物件類型」預設是開的：只處理清單裡的種類，其他東西忽略。關掉後清單只是起始清單：
+"固定物件類型" (fixed object types) in the settings is on by default: only the listed kinds are handled, everything
+else is ignored. When it is off, the list is only the starting list:
 
-1. 每一輪 SAM 3 多跑一個泛用提示詞 `small object`（≥ 0.72）。扣掉已經算給清單種類的遮罩、扣掉貼邊的，剩下的就是清單外的東西。
-2. 出現**新的**東西時才問 Qwen：給整張圖（白框標出）加一張特寫，只要它取名。名稱的主要名詞是容器、桌子、手臂就不處理
-   （`red box` 是盒子，`box cutter` 不是）。和清單同名的會叫 `second knife`。
-3. 它要去哪個容器由任務文字決定（見下一節）。
-4. 之後用**位置**追蹤，不用名稱找：沒被夾的東西要在 80 px 內才算同一個。
+1. Every round SAM 3 also runs the generic prompt `small object` (≥ 0.72). What remains after removing the masks that
+   already count as a listed kind, and the instances along the border, are the things that are not in the list.
+2. Qwen is asked only when a **new** thing appears: it gets the whole picture (the thing marked with a white box) and
+   a close-up, and only has to name it. A name whose head noun is a container, the table or the robot is ignored
+   (`red box` is a box, `box cutter` is not). A second object of a listed kind is called `second knife`.
+3. Its container comes from the task text (next section).
+4. From then on it is tracked by **position**, not by name: a thing nobody is handling is the same thing only if it
+   is found within 80 px of where it was.
 
-只有出現新東西的那一輪會多幾秒（一樣約 10 秒），其他輪和固定時一樣快。pi0.5 沒學過那些物件的句子，不一定夾得起來。
+Only the round in which a new thing appears takes longer (about 10 s per thing); the other rounds are as fast as with
+the fixed list. pi0.5 was never trained on sentences for those objects and may fail to pick them up.
 
-## 任務理解（Qwen）
+## Understanding the task (Qwen)
 
-任務開始時 Qwen 把句子轉成目標（`parse_task`）：每種物件要去哪個容器，以及先後、數量、不要碰等限制。容器不存在設定裡，一律由句子決定。
+At the start Qwen turns the sentence into a goal (`parse_task`): the container for each kind of object, and
+constraints such as order, counts and "do not touch". No container is stored per kind anywhere; the sentence decides.
 
-- **句子有寫容器**（「把手術刀放到藍色籃子」）：照句子。
-- **句子沒寫容器**（「把手術刀收起來」「幫我清空桌面」）：容器照場景的預設指示分（config.json `task`：銳器 red box、其他 blue basket），
-  但只處理句子要收的物件。程式另外問 Qwen 一次「這句任務要動哪些物件」（`task_scope`），不在範圍內的不處理。
-- **清單外的東西**（open list）：先照使用者的原句決定容器（「把剪刀放 blue basket」）；原句沒給它容器、但有要收它時，才用預設指示。
-  這條路靠 Qwen 取的名稱和原句對得上，取成別的名字就會被當成不用處理。
+- **The sentence names a container** ("put the scalpel in the blue basket"): that is what happens.
+- **The sentence names no container** ("put the scalpel away", "clear the table"): the container follows the scene's
+  standing instruction (`task` in config.json: sharp objects to the red box, the rest to the blue basket), but only
+  for the objects the sentence asks for. The code asks Qwen one more question, "which objects does this task ask to
+  move" (`task_scope`); everything else is left alone.
+- **Things outside the list** (open list): the user's own sentence decides first ("put the scissors in the blue
+  basket"); the standing instruction is used only when the sentence asks for the thing but gives it no container.
+  This depends on Qwen's name matching the sentence: a thing that gets a different name is treated as not asked for.
 
-固定物件類型開著時，任務裡的東西如果不在清單內，會直接報錯並提示去關掉這個開關。
+With fixed object types on, a task about something that is not in the list stops with an error that points to this
+switch.
 
-規劃模型可選 `qwen3.8:27b`（預設）或 `qwen3.5:9b`（config.json `vlm.models`），都跑在 Thor 的 Ollama；開始任務時會把沒選的那個從記憶體卸載。
+The planner model is `qwen3.8:27b` (default) or `qwen3.5:9b` (`vlm.models` in config.json), both served by Ollama on
+the Thor. Starting a task unloads the one that is not selected.
 
-## 什麼時候算「這次嘗試結束」
+## When an attempt ends
 
-夾爪張開不一定是放好了：東西滑掉時 pi0.5 會張開再夾一次。判斷方式是看張開當下的 shoulder_pan 角度（config.json `release_zones`）。
-真實 500 集資料裡，最後放開時紅盒上方是 35–47 度、藍籃上方 58–75 度，所有夾取姿勢（−37–26 度）和 85 次中途重夾的張開都低於這個範圍。
-所以只有在這兩個範圍內張開才算放置並回原位，其他地方張開記為「重夾」，嘗試繼續到逾時為止。
-放錯盒子（指令紅盒卻在藍籃上方放開）會寫在結果裡。
+An open gripper does not always mean the object was placed: when something slips, pi0.5 opens and grasps again. The
+test is the shoulder_pan angle at the moment the gripper opens (`release_zones` in config.json). In the 500 real
+episodes the final release happens at 35–47° over the red box and 58–75° over the blue basket, while every grasp pose
+(−37° to 26°) and all 85 mid-episode re-grasps lie below that range. So only an opening inside those two ranges ends
+the attempt; an opening anywhere else is recorded as a re-grasp and the attempt goes on until the timeout. A release
+over the wrong container (told "red box", opened over the blue basket) is noted in the result.
 
-盒子位置和訓練資料不同時要跟著改 `release_zones`；設定裡可以關掉這個判斷（回到「一張開就結束」）。
+If the containers stand somewhere else than in the training data, `release_zones` has to follow. The settings can
+switch this test off (back to "any opening ends the attempt").
 
-## 設定（右上「⚙ 設定」）
+## Settings ("⚙ 設定" at the top right)
 
-- **固定物件類型**：見上面 [open list](#固定物件類型關掉時open-list)。
-- **固定的物件種類**：只固定「有哪些東西」（中文名、英文名），可新增、刪除、改名，儲存到 `objects.json`；「還原預設」回到 config.json 的五種。
-  新增的種類沒有自己的提示詞時，SAM 3 直接用英文名去找。
-- **看的範圍**：在側面相機畫面上點出一個多邊形（至少 3 點）。範圍外塗成灰色並裁掉，SAM 3 和 Qwen 只看得到範圍內，
-  用來避開籃子和盒子裡的東西。pi0.5 看到的畫面不受影響。完整畫面另存成 `runs/<時間>/judge_NNN_full.jpg`。
-- **拍照姿勢**：打開後，每次嘗試結束手臂先移到設定的姿勢拍照，拍完才回起始姿勢；pi0.5 仍從起始姿勢開始。
-  設定裡有「測試」按鈕。預設角度（config.json `photo_pose`）是估計值。
-- 看的範圍和拍照姿勢存在 `view.json`。移動由 `rollout_agent.py` 在 policy 沒有執行時進行。
+- **Fixed object types**: see [Open list](#open-list-fixed-object-types-off).
+- **The object kinds**: only "which things exist" is fixed here (Chinese label, English name). Kinds can be added,
+  removed and renamed; they are saved to `objects.json`, and "還原預設" restores the five in config.json. A kind
+  without a prompt of its own is searched by its English name.
+- **Visible region**: click a polygon (at least 3 points) on the side-camera picture. Everything outside is greyed out
+  and cropped, so SAM 3 and Qwen see only the inside; this keeps the contents of the basket and the box out of view.
+  The picture pi0.5 sees is not affected. The full picture is saved as `runs/<time>/judge_NNN_full.jpg`.
+- **Photo pose**: when on, the arm moves to a set pose after every attempt, the picture is taken there, and only then
+  does it return to the start pose; pi0.5 still starts from the start pose. There is a "test" button. The default
+  angles (`photo_pose` in config.json) are estimates.
+- Region and photo pose are stored in `view.json`. The move is made by `rollout_agent.py` while the policy is not running.
 
-### 執行參數（網頁或 config.json 的 `timing`）
+### Execution parameters (page, or `timing` in config.json)
 
-| 參數 | 預設 | 說明 |
+| Parameter | Default | Meaning |
 |---|---|---|
-| attempt_timeout_s | 45 | 一次嘗試最長幾秒 |
-| grip_delta | 12 | 夾爪數值（0–100）比這次嘗試的最高點低這麼多算「閉合」，之後又回升這麼多算「放開」 |
-| release_delta | 6 | 在容器上方，夾爪比最緊時張開這麼多（持續 0.3 秒）就算放開。棉球、玻璃瓶常只張開 3–10，用 grip_delta 會漏掉 |
-| box_dwell_s | 8 | 夾著東西在容器上方停這麼久仍沒看到放開，就結束這次嘗試；到過容器上方後又離開也會結束 |
-| release_s / post_release_s | 1 / 2 | 放開要持續幾秒；之後再讓 policy 多跑幾秒（讓手臂先離開盒子）才回原位 |
-| home_s | 1.5 | 回原位的時間（0.8–5） |
-| settle_s | 0.8 | 回到原位後等幾秒才拍照判斷 |
-| max_attempts_per_object | 6 | 同一種嘗試這麼多次還在桌上就放棄這一種 |
-| max_attempts | 20 | 整個任務的嘗試次數上限 |
+| attempt_timeout_s | 45 | longest duration of one attempt, in seconds |
+| grip_delta | 12 | the gripper value (0–100) this far below the attempt's maximum counts as "closed"; rising this far again counts as "open" |
+| release_delta | 6 | over a container, an opening of this much from the tightest value (held 0.3 s) counts as a release. Cotton ball and bottle often open only 3–10, which grip_delta would miss |
+| box_dwell_s | 8 | holding something over a container this long without a release ends the attempt; so does leaving the container after reaching it |
+| release_s / post_release_s | 1 / 2 | how long the opening must last; then the policy runs a little longer (so the arm leaves the box) before the reset |
+| home_s | 1.5 | duration of the return to the start pose (0.8–5) |
+| settle_s | 0.8 | wait after the return before the picture is taken |
+| max_attempts_per_object | 6 | a kind still on the table after this many attempts is given up |
+| max_attempts | 20 | limit on attempts for the whole task |
 
-`scene_note` 是一句關於場景的話，只在 `JUDGE=vlm` 時用（放進 Qwen 看圖的問題裡）。
+`scene_note` is a sentence about the scene used only with `JUDGE=vlm` (it goes into the question Qwen answers from
+the picture).
 
-## 換權重
+## Changing the weights
 
-- 下拉選單列出 `~/pi05_inference/*.yaml` 和 `servers/*.yaml`。
-- 新權重：把 checkpoint 資料夾放進 `~/Desktop/so101_pi05_finetune_20261201/`（要有 `model.safetensors` 和 `config.json`），
-  重新整理網頁就會出現（自動產生 yaml，port 接續現有的最大值）。
+- The menu lists `~/pi05_inference/*.yaml` and `servers/*.yaml`.
+- New weights: put the checkpoint folder in `~/Desktop/so101_pi05_finetune_20261201/` (it needs `model.safetensors`
+  and `config.json`) and reload the page (a yaml is generated; its port continues after the highest one in use).
 
-## 實驗紀錄
+## Training data and weights
 
-「實驗」分頁：填任務文字和桌上物品數，按「開始一次試驗」。agent 以 YOLO 模式跑完，結束時記一筆到 `experiments.json`：
-權重、完成物品數／總數、總時間、指令次數、結束方式、規劃模型。
+The data and the weights are too large for this repository (about 7 GB of data, 62 GB of weights). They are on the
+lab NAS under `Student_Work/Sean/so101/`.
 
-- 依 pi0.5 權重分開統計：試驗次數、全部完成的比例、物品完成率、平均時間。
-- 完成數是從側面相機數的（曾在桌上、最後不在桌上），看不到盒子裡面；放錯盒子或掉到桌外時在表格裡直接改數字。
-- 可寫備註、刪除單筆、下載 CSV（`/api/experiments.csv`）。每次試驗的照片和過程在 `runs/<時間>/`。
+### Data (`so101/data/`)
 
-## 評估
+Everything is in LeRobot v3.0 format at 10 Hz, with cameras `observation.images.third` / `.wrist` (640×480) and a
+6-D joint vector (`shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper`; the first five in
+degrees, the gripper 0–100).
 
-題目都是「五種物件各自還在不在桌上」，一張圖五種全對才算對。
-
-**離線，2026-12-04 的標註圖**（細節和注意事項在 [`docs/SAM3_EVAL.md`](docs/SAM3_EVAL.md)）：
-
-| 測試 | SAM 3 | Qwen 3.5 9b | Qwen 3.8 27b |
+| Folder | Content | Episodes / frames | Size |
 |---|---|---|---|
-| 原圖（128 張） | 128 | 128 | 122 |
-| 雜物（27 張） | 12 | 16 | 5 |
-| 每次判斷 | 0.5–0.75 秒（Thor） | 2.5 秒 | 4.1 秒 |
+| `real_500` | teleoperated demonstrations on the real arm, 100 per task for 5 tasks (includes the 50 of `real_50`) | 500 / 67,088 | 621 MB |
+| `real_50` | the first 50 episodes (10 per task); contains the follower calibration `so101_calibration/` | 50 / 8,717 | 79 MB |
+| `sim_old_979` | Isaac Sim, collected automatically by an IK script, successes only; start pose differs from the real arm | 979 / 288,883 | 3.3 GB |
+| `sim_new_901` | the same, with start pose, joint limits and gripper scale aligned to the real arm | 901 / 259,391 | 2.9 GB |
+| `sim_scene` | the simulation scene `so101_box_scene.usdz` | – | 65 MB |
 
-**實機畫面，2026-12-08–09 的 101 次判斷**（39 張有手術刀）：手術刀有無判斷對 92 張（`silver knife`）→ 101 張（`long thin metal tool`）。
-之後一次沒用來挑提示詞的任務 7/7。
+The five tasks of `real_500` (one episode = leave the start pose, pick the object, put it in the container, open the
+gripper):
 
-讀這些數字要注意：
+| Episodes | Task sentence | Median length |
+|---|---|---|
+| 0–99 | Pick up the syringe and place it in the red box | 11.2 s |
+| 100–199 | Pick up the glass bottle and place it in the blue basket | 12.8 s |
+| 200–299 | Pick up the gauze and place it in the blue basket | 14.3 s |
+| 300–399 | Pick up the cotton ball and place it in the blue basket | 13.8 s |
+| 400–499 | Pick up the knife and place it in the red box | 11.9 s |
 
-- SAM 3 的提示詞和門檻是在同一批圖上挑的，所以對 SAM 3 偏樂觀。
-- 雜物是弱點：透明手套會被當成紗布，美工刀、鉗子的畫面會多報棉球。錯誤以「多報」為主，後果是對不存在的物件下指令。
-- 螺絲起子在 `long thin metal tool` 下有 0.70–0.73，離門檻 0.78 不遠（美工刀 0.53、剪刀 0.44）。
+The simulated data covers only the syringe, the dropper bottle and the scalpel handle; there is no simulated gauze or
+cotton ball.
 
-重跑離線評估：
+### Weights (`so101/weight/`)
 
-    ~/pi05_inference/venv/bin/python eval_sam3.py          # 每個實例的分數寫到 eval_sam3/*.json
-    python3 score_sam3.py eval_sam3 <標註資料夾 _vlm_accuracy_20261204> \
+All are full fine-tunes of `lerobot/pi05_base` (lerobot 0.7.1, bfloat16, image augmentation on, effective batch 128,
+learning rate 5e-5), predicting 50 steps (5 s) at a time. Each folder is a checkpoint that loads as it is
+(`model.safetensors`, 9.35 GB, with the config and processor files and `train.log`).
+
+| Folder | Training data | Steps | Final training loss |
+|---|---|---|---|
+| `pi05_real50_1200steps_20261201` | real 50 | 1,200 | 0.012 |
+| `pi05_simold450_real50x8_3000steps_20261201` | old sim 450 + real 50 ×8 | 3,000 | 0.006 |
+| `pi05_real500_6000steps_20261202` | real 500 | 6,000 | 0.007 |
+| `pi05_simold979_real500x2_9000steps_20261202` | old sim 979 + real 500 ×2 | 9,000 | 0.005 |
+| **`pi05_simold979_simnew901_real500x2_14000steps_20261202`** | old sim 979 + new sim 901 + real 500 ×2 | 14,000 | 0.004 |
+| `pi05_simnew901_real500x2_9000steps_20261203` | new sim 901 + real 500 ×2 | 9,000 | 0.005 |
+| `pi05_simold979_simnew901_only_11000steps_20261203` | old sim 979 + new sim 901, no real data (ablation) | 11,000 | 0.003 |
+
+- The one in bold is used on the arm at present (policy server config `server_allsim.yaml`); the task in Figure 3 ran with it.
+- "×8" and "×2" are how many times the real data is repeated in a mixed dataset, to bring its share of the frames to
+  about one third.
+- The loss is the training loss; no validation set was held out. It cannot be compared across datasets and says
+  nothing about success on the real arm.
+- Inference needs the follower calibration used for recording (`data/real_50/so101_calibration/my_follower.json`).
+- Details per checkpoint (training machine, SHA-256, differences in data conversion) are in `so101/weight/README.md` on the NAS.
+
+## Experiment records
+
+Experiment tab: enter the task text and the number of objects on the table and press "開始一次試驗" (start a trial).
+The agent runs in YOLO mode and writes one record to `experiments.json` at the end: weights, objects done / total,
+total time, number of commands, how it ended, planner model.
+
+- Statistics are kept per pi0.5 weights: number of trials, share of trials with everything done, object completion
+  rate, mean time.
+- The number done is counted from the side camera (was on the table, is not at the end); the inside of the containers
+  is not seen. Correct the number in the table when something went into the wrong container or fell off the table.
+- Notes can be added, single records deleted, and a CSV downloaded (`/api/experiments.csv`). Pictures and the course
+  of each trial are in `runs/<time>/`.
+
+## Evaluation
+
+The question is always "is each of the five kinds still on the table"; a picture is right only when all five are right.
+
+**Offline, on the labelled pictures of 2026-12-04** (details and caveats in [`docs/SAM3_EVAL.md`](docs/SAM3_EVAL.md), in Chinese):
+
+| Test | SAM 3 | Qwen 3.5 9b | Qwen 3.8 27b |
+|---|---|---|---|
+| Unchanged pictures (128) | 128 | 128 | 122 |
+| Clutter (27) | 12 | 16 | 5 |
+| Time per judgement | 0.5–0.75 s (Thor) | 2.5 s | 4.1 s |
+
+**Pictures from the real arm, 101 judgements on 2026-12-08–09** (39 with a scalpel): the scalpel's presence was judged
+correctly in 92 (`silver knife`) → 101 (`long thin metal tool`). One later task that was not used for choosing the
+prompt: 7 of 7.
+
+Read these numbers with care:
+
+- SAM 3's prompts and thresholds were chosen on the same pictures, so the numbers favour SAM 3.
+- Clutter is the weak point: a transparent glove is taken for gauze, and pictures with a box cutter or pliers get a
+  false cotton ball. Most errors are false reports, which make the agent send a command for an object that is not there.
+- A screwdriver scores 0.70–0.73 for `long thin metal tool`, not far below the threshold of 0.78 (box cutter 0.53,
+  scissors 0.44).
+
+To repeat the offline evaluation:
+
+    ~/pi05_inference/venv/bin/python eval_sam3.py          # writes every instance's score to eval_sam3/*.json
+    python3 score_sam3.py eval_sam3 <labelled folder _vlm_accuracy_20261204> \
         --prompts "knife=long thin metal tool,syringe=syringe,glass bottle=dropper bottle,gauze=white cloth,cotton ball=cotton ball" \
         --thresholds "knife=0.78,glass bottle=0.4,gauze=0.45"
 
-離線評估有套用「一塊遮罩只算一種」，沒有套用「貼邊不算」（那批圖沒有存可視區域的多邊形）。
+The offline evaluation applies "one mask, one kind" but not the border rule (the polygon of the visible region was
+not stored with those pictures).
 
-## 檔案
+## Files
 
-    app.py              網頁伺服器＋agent 迴圈（任務理解、open list、嘗試結束的判斷）
-    sam3_judge.py       SAM 3 桌面判斷：偵測、遮罩互斥、貼邊規則、清單外物件、標註圖
-    planner/            goal_planner.py（目標解析與選擇）、base.py（模型後端，含 Ollama）
-    rollout_agent.py    lerobot-rollout 的包裝：手臂靜止時也持續更新相機畫面
-    index.html          網頁
-    config.json         任務、物件、提示詞與門檻、Qwen、手臂與相機、時間參數
-    arm_pose.py, poses/start.json    起始姿勢
-    eval_sam3.py, score_sam3.py      離線評估
-    docs/               architecture.png／.svg、make_architecture.py、SAM3_EVAL.md、index.html（/docs 頁）
-    servers/            權重資料夾裡沒有對應 yaml 的 checkpoint，會自動在這裡產生一份
-    runs/<時間>/        每次任務：每次判斷的畫面（_full／_third／_wrist／_sam3）、history.json、metadata.json
+    app.py              web server + agent loop (task understanding, open list, end-of-attempt test)
+    sam3_judge.py       SAM 3 table judge: detection, mask exclusivity, border rule, unlisted things, annotated picture
+    planner/            goal_planner.py (goal parsing and choice), base.py (model backends, including Ollama)
+    rollout_agent.py    wrapper around lerobot-rollout: keeps the camera pictures fresh while the arm is still
+    index.html          the web page
+    config.json         task, objects, prompts and thresholds, Qwen, arm and cameras, timing
+    arm_pose.py, poses/start.json    start pose
+    eval_sam3.py, score_sam3.py      offline evaluation
+    docs/               architecture.png / .svg, make_architecture.py, media/, SAM3_EVAL.md, index.html (the /docs page)
+    servers/            a yaml is generated here for a checkpoint folder that has none
+    runs/<time>/        per task: the pictures of every judgement (_full / _third / _wrist / _sam3), history.json, metadata.json
 
-## 已知限制
+## Known limits
 
-- 不驗證東西進了哪個盒子；掉到桌外或被擋住也會被當成放好。
-- 物件被別的東西完全蓋住時 SAM 3 找不到，會被當成已放好。
-- 提示詞和門檻是針對這組物件、這塊綠色桌布和這個相機位置挑的。
-- open list 在真實手臂上夾取途中的追蹤還沒完整驗證：沒被夾的東西被推動超過 80 px 會被當成新東西重新取名。
-- `/reset` 是關節空間直線回原位；夾爪還在盒子裡就回原位可能會碰到盒子，所以有 `post_release_s`。
-- Qwen 27B 佔約 17 GB 記憶體，多個 policy server 同時開著時 Thor 的記憶體會很緊，用不到的 server 請關掉。
+- Which container an object went into is not verified; one that falls off the table or is hidden also counts as put away.
+- An object completely covered by another is not found by SAM 3 and counts as put away.
+- Prompts and thresholds were chosen for these objects, this green cloth and this camera position.
+- Tracking in open-list mode during real pick-and-place is not fully verified: a thing nobody is handling that gets
+  pushed more than 80 px is taken for a new thing and named again.
+- `/reset` goes straight back in joint space; returning while the gripper is still inside a box can hit the box, which
+  is what `post_release_s` is for.
+- Qwen 27B takes about 17 GB of memory. With several policy servers running the Thor gets tight; stop the ones not in use.
 
-## 變更紀錄
+## Change log
 
-- **2026-12-09**　手術刀提示詞 `silver knife` ≥ 0.2 → `long thin metal tool` ≥ 0.78。手術刀反射到紅盒變成暗紅色、或靠在玻璃瓶旁邊時，
-  舊提示詞只有 0.00–0.15，手術刀還在桌上就宣告完成。試過的 36 個提示詞裡，叫名字的（scalpel、surgical knife）幾乎是 0 分。
-- **2026-12-09**　固定的五種也套用「貼邊不算」。第一版門檻用 20 %，把放在畫面下緣的紗布（22 %）也丟了，同日改成 50 %。
-  量這個比例要用 `view.json` 的多邊形和 `_full.jpg`；用畫面上的灰色區域估可視範圍會低估。
-- **2026-12-08**　任務沒寫容器時只處理句子要收的物件（以前「把手術刀收起來」會全部收走）；清單外的東西照原句決定容器。
-- **2026-12-08**　open list 改成 SAM 3 用泛用提示詞找、Qwen 只取名、用位置追蹤。第一版是 Qwen 列名、SAM 3 用名稱找，
-  漏了耳機盒（名稱和 earbud 相近被合併）、美工刀（被叫成 scissors 後分數掉到門檻下，或被當成清單裡的 knife）、瓶蓋（被叫成 cotton ball）。
-- **2026-12-08**　SAM 3 取代 Qwen 看桌面；語音輸入；動作剛結束的瞬間按「停止」不再乾等 60 秒。
-- **2026-12-04**　原版：Qwen 看圖判斷桌面（tag `vlm-judge-20261204`）。
+- **2026-12-09** Scalpel prompt `silver knife` ≥ 0.2 → `long thin metal tool` ≥ 0.78. A scalpel that mirrors the red
+  box (it looks dark red) or lies against the bottle scored only 0.00–0.15 with the old prompt, and the task was
+  declared done with the scalpel still on the table. Of 36 prompts tried, the ones that name the object (scalpel,
+  surgical knife) score almost 0.
+- **2026-12-09** The border rule also applies to the five listed kinds. The first threshold, 20 %, also dropped a gauze
+  lying at the bottom edge of the picture (22 %); it was changed to 50 % the same day. Measure this share with the
+  polygon in `view.json` and the `_full.jpg` picture; estimating the visible region from the grey area underestimates it.
+- **2026-12-08** A task without a container handles only the objects the sentence asks for (before, "put the scalpel
+  away" put everything away); things outside the list take their container from the user's sentence.
+- **2026-12-08** Open list rebuilt: SAM 3 finds things with a generic prompt, Qwen only names them, tracking is by
+  position. In the first design Qwen listed names and SAM 3 searched for them, which missed an earbud case (merged
+  with "earbud"), a box cutter (called scissors, then its score fell below the threshold; or taken for the listed
+  knife) and a bottle cap (called cotton ball).
+- **2026-12-08** SAM 3 replaces Qwen for looking at the table; voice input; pressing "stop" right after an action ends
+  no longer waits 60 s.
+- **2026-12-04** Original version: Qwen judges the table from the picture (tag `vlm-judge-20261204`).
