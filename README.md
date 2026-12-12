@@ -352,11 +352,11 @@ not stored with those pictures).
 
 ## Contributors
 
-- Sean ([@seannnnnn1017](https://github.com/seannnnnn1017))
-- 鐘子恒
-- 戴立紘
-- 賴冠儒
-- Kyle ([@Kylehsu0225](https://github.com/Kylehsu0225))
+- HSIANG YU-HSIANG 向宇翔 ([@seannnnnn1017](https://github.com/seannnnnn1017))
+- ZHONG ZI-HENG 鐘子恒 ([@Zhong-Zi-Zeng](https://github.com/Zhong-Zi-Zeng))
+- DAI LI-HONG 戴立紘 ([@lihong0324](https://github.com/lihong0324))
+- LAI GUAN-RU 賴冠儒 ([@GuanRuLai](https://github.com/GuanRuLai))
+- KYLE HSU ([@Kylehsu0225](https://github.com/Kylehsu0225))
 
 ## Change log
 
