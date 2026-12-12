@@ -350,6 +350,13 @@ not stored with those pictures).
   is what `post_release_s` is for.
 - Qwen 27B takes about 17 GB of memory. With several policy servers running the Thor gets tight; stop the ones not in use.
 
+## Contributors
+
+- Sean ([@seannnnnn1017](https://github.com/seannnnnn1017))
+- 鐘子恒
+- 戴立紘
+- 賴冠儒
+
 ## Change log
 
 - **2026-12-09** Scalpel prompt `silver knife` ≥ 0.2 → `long thin metal tool` ≥ 0.78. A scalpel that mirrors the red

@@ -292,6 +292,13 @@ SAM 3 對 "scalpel"、"gauze"、"glass bottle" 這些名稱幾乎是 0 分，所
 - `/reset` 是關節空間直線回原位；夾爪還在盒子裡就回原位可能會碰到盒子，所以有 `post_release_s`。
 - Qwen 27B 佔約 17 GB 記憶體，多個 policy server 同時開著時 Thor 的記憶體會很緊，用不到的 server 請關掉。
 
+## 貢獻者
+
+- Sean（[@seannnnnn1017](https://github.com/seannnnnn1017)）
+- 鐘子恒
+- 戴立紘
+- 賴冠儒
+
 ## 變更紀錄
 
 - **2026-12-09**　手術刀提示詞 `silver knife` ≥ 0.2 → `long thin metal tool` ≥ 0.78。手術刀反射到紅盒變成暗紅色、或靠在玻璃瓶旁邊時，
