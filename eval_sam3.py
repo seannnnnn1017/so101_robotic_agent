@@ -20,7 +20,7 @@ from sam3_judge import Sam3Judge
 
 HERE = Path(__file__).resolve().parent
 ACC = Path.home() / 'Desktop/so101_robotic_agent/runs/_vlm_accuracy_20261204'
-PROMPTS = {'knife': ['silver object', 'silver knife', 'silver metal tool'], 'syringe': ['syringe'],
+PROMPTS = {'knife': ['long thin metal tool', 'silver object', 'silver knife', 'silver metal tool'], 'syringe': ['syringe'],
            'glass bottle': ['bottle', 'dropper bottle', 'brown bottle'], 'gauze': ['white cloth', 'white fabric'],
            'cotton ball': ['cotton ball', 'white ball']}
 
